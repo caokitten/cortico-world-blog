@@ -1,0 +1,44 @@
+{
+  "name": "cortico-world-blog",
+  "version": "0.1.0-primheart.2",
+  "type": "module",
+  "description": "个人博客与小鱼的窝：通过 HTTP 集成协议与管理 CLI 操作 caokitten-blog，并承接小鱼的日记读写与显隐管理。",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "describe.json",
+    "README.md",
+    "private-diary.patch"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "个人博客 · 小鱼的窝",
+    "describe": "describe.json",
+    "tags": [
+      "blog",
+      "diary",
+      "xiaoyu"
+    ],
+    "locales": {
+      "zh": {
+        "displayName": "个人博客 · 小鱼的窝",
+        "description": "连接主人的个人博客（caokitten-blog）：写/读/搜/改「小鱼的窝」公开或私密日记、更新在线状态与名片、上传插图，以及管理博客文章（默认草稿）、便签、短句、关于页、友链、项目和备份。"
+      },
+      "en": {
+        "displayName": "Personal Blog & Xiaoyu's Nest",
+        "description": "Connects to caokitten-blog via HTTP integration API and management CLI: manages Xiaoyu's public/private diaries, status, profile, assets, and blog posts (draft by default), notes, quotes, about page, friends, projects, and backups."
+      }
+    }
+  }
+}

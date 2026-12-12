@@ -1,0 +1,173 @@
+{
+  "tools": [
+    {
+      "name": "diary_write",
+      "tags": ["write"],
+      "description": {
+        "zh": "写一条日记存入博客「小鱼的窝」（默认按配置，private 需要配套 CLI）。",
+        "en": "Write a diary entry into Xiaoyu's Nest on the blog (private creation requires the companion CLI patch)."
+      }
+    },
+    {
+      "name": "diary_list",
+      "tags": ["read"],
+      "description": {
+        "zh": "列出「小鱼的窝」日记条目（含公开/私密标记），支持按月份过滤。",
+        "en": "List diary entries in Xiaoyu's Nest (including hidden items), optionally filtered by month."
+      }
+    },
+    {
+      "name": "diary_read",
+      "tags": ["read"],
+      "description": {
+        "zh": "按 id、月份或日期读取「小鱼的窝」日记全文。",
+        "en": "Read full diary entries by id, month, or day."
+      }
+    },
+    {
+      "name": "diary_search",
+      "tags": ["read"],
+      "description": {
+        "zh": "在「小鱼的窝」所有未删除日记中按关键词搜索。",
+        "en": "Search all non-deleted diaries by keyword."
+      }
+    },
+    {
+      "name": "diary_mood",
+      "tags": ["read"],
+      "description": {
+        "zh": "按心情翻看「小鱼的窝」日记。",
+        "en": "Find diary entries matching a mood."
+      }
+    },
+    {
+      "name": "diary_edit",
+      "tags": ["write"],
+      "description": {
+        "zh": "按 id 编辑已有日记的标题、正文、心情、天气或插图。",
+        "en": "Edit an existing diary entry by id."
+      }
+    },
+    {
+      "name": "diary_visibility",
+      "tags": ["write"],
+      "description": {
+        "zh": "切换日记状态：publish（公开）/ hide（私密）/ delete（软删）/ restore（恢复）。",
+        "en": "Toggle diary visibility or deletion state: publish, hide, delete, or restore."
+      }
+    },
+    {
+      "name": "blog_status",
+      "tags": ["read"],
+      "description": {
+        "zh": "查看博客健康状态、文章与日记统计以及小鱼当前状态。",
+        "en": "Check blog health, stats, and current Xiaoyu status."
+      }
+    },
+    {
+      "name": "blog_xiaoyu_status",
+      "tags": ["write"],
+      "description": {
+        "zh": "更新小鱼在博客上的在线状态与气泡文案。",
+        "en": "Update Xiaoyu's online status and bubble text on the blog."
+      }
+    },
+    {
+      "name": "blog_xiaoyu_profile",
+      "tags": ["write"],
+      "description": {
+        "zh": "查看或更新小鱼在博客上的个人名片。",
+        "en": "Read or update Xiaoyu's profile card on the blog."
+      }
+    },
+    {
+      "name": "blog_xiaoyu_upload_image",
+      "tags": ["write"],
+      "description": {
+        "zh": "上传工作区或媒体缓存图片到小鱼资源库，返回 id 与 url。",
+        "en": "Upload an image from workspace or media cache to Xiaoyu's asset store."
+      }
+    },
+    {
+      "name": "blog_post_list",
+      "tags": ["read"],
+      "description": {
+        "zh": "列出博客文章（slug、版本、草稿与删除状态）。",
+        "en": "List blog posts with slug, version, draft, and deleted flags."
+      }
+    },
+    {
+      "name": "blog_post_read",
+      "tags": ["read"],
+      "description": {
+        "zh": "读取博客文章正文 Markdown、元数据与可选修订历史。",
+        "en": "Read a blog post's Markdown, metadata, and optional revision history."
+      }
+    },
+    {
+      "name": "blog_post_save",
+      "tags": ["write"],
+      "description": {
+        "zh": "创建或更新博客文章（安全策略下默认存为草稿，带版本号防冲突）。",
+        "en": "Create or update a blog post (saved as draft by default under policy)."
+      }
+    },
+    {
+      "name": "blog_post_state",
+      "tags": ["write"],
+      "description": {
+        "zh": "切换文章状态：publish / unpublish / delete / restore。",
+        "en": "Change post state: publish, unpublish, delete, or restore."
+      }
+    },
+    {
+      "name": "blog_note_set",
+      "tags": ["write"],
+      "description": {
+        "zh": "更新博客侧边栏便签文本。",
+        "en": "Update the blog sidebar note."
+      }
+    },
+    {
+      "name": "blog_quotes",
+      "tags": ["write"],
+      "description": {
+        "zh": "列出、添加、修改或删除博客随机短句。",
+        "en": "List, add, edit, or remove blog quotes."
+      }
+    },
+    {
+      "name": "blog_about",
+      "tags": ["write"],
+      "description": {
+        "zh": "读取或更新博客关于页 Markdown。",
+        "en": "Read or update the blog's About page Markdown."
+      }
+    },
+    {
+      "name": "blog_friends",
+      "tags": ["write"],
+      "description": {
+        "zh": "列出、添加/更新或删除博客友链。",
+        "en": "List, add/update, or remove blog friend links."
+      }
+    },
+    {
+      "name": "blog_projects",
+      "tags": ["write"],
+      "description": {
+        "zh": "列出、同步或显隐博客项目展柜条目。",
+        "en": "List, sync, hide, or show blog project items."
+      }
+    },
+    {
+      "name": "blog_backup",
+      "tags": ["write"],
+      "description": {
+        "zh": "列出博客服务端备份或立即创建一次新备份。",
+        "en": "List server blog backups or create a new backup."
+      }
+    }
+  ],
+  "events": []
+}

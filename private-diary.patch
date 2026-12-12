@@ -1,0 +1,27 @@
+diff --git a/cli/manage.ts b/cli/manage.ts
+index 3ad6d59..aa6107f 100644
+--- a/cli/manage.ts
++++ b/cli/manage.ts
+@@ -283,6 +283,22 @@ export async function manage(r: RequestData): Promise<any> {
+     }
+     case 'xiaoyu asset upload':
+       return image('xiaoyu')
++    case 'xiaoyu diary private': {
++      const { diarySchema, digest } = await import('../src/server/content.ts')
++      const { randomUUID } = await import('node:crypto')
++      return tx(() => {
++        const data = diarySchema.parse(r.data)
++        const hash = digest(JSON.stringify(data))
++        const old = list<Diary>('xiaoyu_diaries').find((d) => d.externalId === data.externalId)
++        if (old) {
++          if (!old.hidden || old.deleted || old.hash !== hash) throw Error('conflict')
++          return { id: old.id, duplicate: true }
++        }
++        const id = randomUUID()
++        set('xiaoyu_diaries', id, { ...data, id, source: 'cli', hash, hidden: true })
++        return { id, duplicate: false }
++      })
++    }
+     case 'xiaoyu diary list':
+       return list('xiaoyu_diaries')
+     case 'xiaoyu diary hide':
