@@ -1,8 +1,8 @@
 /**
- * 博客本体与小鱼其他能力的 17 把管理工具（含 3 把博客写审批工具）。
+ * 博客本体与小鱼其他能力的 18 把管理工具（含分片缓冲区 + 3 把博客写审批工具）。
  *
  * 权限策略（已锁定）：
- * - 小鱼名片 / 状态 / 图片上传与首页侧栏便签全开放（自主）；
+ * - 小鱼名片 / 状态 / 图片上传、首页侧栏便签、本地正文分片缓冲区全开放（自主）；
  * - 主人博客本体写操作（blog_post_save / blog_post_state / blog_quotes(增改删) /
  *   blog_about(update) / blog_friends(增删) / blog_projects(sync/hide/show) / blog_backup(create)）
  *   受 `siteWritePolicy`（approval / readonly / open）硬闸门控制；
@@ -12,6 +12,7 @@
 import type { ToolDef } from 'cortico/core/types.ts';
 import type { BlogWorldConfig } from '../config.ts';
 import type { BlogApiClient, XiaoyuProfile, XiaoyuState } from './api-client.ts';
+import { MAX_CHUNK_CHARS, type BlogBodyChunkStore } from './body-chunks.ts';
 import type { BlogCliClient } from './cli-client.ts';
 import { readAllowedImage, type MediaPathRoots } from './media-source.ts';
 import { ownerContextAfter, type EventReaderLike } from './owner-context.ts';
@@ -24,13 +25,173 @@ export interface BlogToolsDeps {
   cli: BlogCliClient;
   mediaRoots: () => MediaPathRoots;
   proposals: BlogWriteProposalStore;
+  chunks: BlogBodyChunkStore;
   getEventStore: () => EventReaderLike | null | undefined;
   getOwnerCtxOpts: () => { cottageConv: string; ownerUid: string };
   onStatusChanged?: () => void;
 }
 
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const READ_DEFAULT_CHARS = 4000;
+const READ_MIN_CHARS = 200;
+const READ_MAX_CHARS = 6000;
+
 export const XIAOYU_STATES = ['idle', 'happy', 'sleeping', 'thinking', 'reading', 'writing'] as const;
+
+interface HistoryEntry {
+  version: number;
+  created?: string;
+  value?: {
+    id?: string;
+    body?: string;
+    data?: Record<string, unknown>;
+    version?: number;
+    deleted?: boolean;
+  };
+}
+
+interface ArticleParts {
+  version: number;
+  data: Record<string, unknown>;
+  body: string;
+  deleted: boolean;
+  history: HistoryEntry[];
+}
+
+interface OutlineHeading {
+  level: number;
+  title: string;
+  offset: number;
+}
+
+function parseScalar(raw: string): unknown {
+  const s = raw.trim();
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (/^-?\d+$/.test(s)) return Number(s);
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1);
+  }
+  if (s.startsWith('[') && s.endsWith(']')) {
+    return s
+      .slice(1, -1)
+      .split(',')
+      .map((x) => String(parseScalar(x)).trim())
+      .filter(Boolean);
+  }
+  return s;
+}
+
+function parseFrontmatterFallback(md: string): { data: Record<string, unknown>; body: string } {
+  const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(md);
+  if (!m) return { data: {}, body: md };
+  const data: Record<string, unknown> = {};
+  let listKey: string | null = null;
+  for (const line of m[1].split(/\r?\n/)) {
+    const item = /^\s*-\s+(.+)$/.exec(line);
+    if (item && listKey) {
+      const arr = Array.isArray(data[listKey]) ? (data[listKey] as unknown[]) : [];
+      arr.push(String(parseScalar(item[1])));
+      data[listKey] = arr;
+      continue;
+    }
+    const kv = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(line);
+    if (!kv) {
+      listKey = null;
+      continue;
+    }
+    const [, key, rest] = kv;
+    if (!rest.trim()) {
+      listKey = key;
+      data[key] = [];
+    } else {
+      listKey = null;
+      data[key] = parseScalar(rest);
+    }
+  }
+  return { data, body: md.slice(m[0].length) };
+}
+
+async function loadArticleParts(cli: BlogCliClient, slug: string, needHistory = false): Promise<ArticleParts> {
+  const history = (await cli.call<HistoryEntry[]>({ cmd: 'post history', args: [slug] })) || [];
+  const top = history[0];
+  if (top?.value?.data && typeof top.value.body === 'string') {
+    return {
+      version: Number(top.version ?? top.value.version ?? 1),
+      data: { ...top.value.data },
+      body: top.value.body,
+      deleted: Boolean(top.value.deleted),
+      history,
+    };
+  }
+  const res = await cli.call<{ zip: string }>({ cmd: 'post pull', args: [slug] });
+  const md = extractZipText(Buffer.from(res.zip, 'base64'), 'index.md')
+    .replace(/\.\/images\/([a-f0-9]{64})\.\w+/g, '/media/$1');
+  const parsed = parseFrontmatterFallback(md);
+  const version = Number(parsed.data.version ?? top?.version ?? 1);
+  return {
+    version,
+    data: parsed.data,
+    body: parsed.body,
+    deleted: false,
+    history: needHistory ? history : [],
+  };
+}
+
+function extractOutline(body: string): OutlineHeading[] {
+  const lines = body.split(/\r?\n/);
+  const out: OutlineHeading[] = [];
+  let offset = 0;
+  let fence = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const code = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (code) {
+      if (!fence) fence = code[1];
+      else if (code[1].startsWith(fence)) fence = '';
+    } else if (!fence) {
+      const h = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+      if (h && out.length < 40) {
+        out.push({ level: h[1].length, title: h[2], offset });
+      }
+    }
+    offset += line.length + (body[offset + line.length] === '\r' ? 2 : body[offset + line.length] === '\n' ? 1 : 0);
+  }
+  return out;
+}
+
+function normalizeTagList(raw: unknown, fieldName: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) throw new Error(`${fieldName} 必须是字符串数组`);
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new Error(`${fieldName} 的每一项都必须是字符串`);
+    const s = item.trim();
+    if (s && !out.includes(s)) out.push(s);
+  }
+  return out;
+}
+
+function normalizeBodyEdits(raw: unknown): Array<{ find: string; replace: string }> | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error('bodyEdits 必须是非空数组（每项包含 find 与 replace）');
+  }
+  return raw.map((item, idx) => {
+    if (!item || typeof item !== 'object') {
+      throw new Error(`bodyEdits[${idx}] 必须是对象`);
+    }
+    const find = (item as Record<string, unknown>).find;
+    const replace = (item as Record<string, unknown>).replace;
+    if (typeof find !== 'string' || !find) {
+      throw new Error(`bodyEdits[${idx}].find 必须是非空字符串`);
+    }
+    if (typeof replace !== 'string') {
+      throw new Error(`bodyEdits[${idx}].replace 必须是字符串`);
+    }
+    return { find, replace };
+  });
+}
 
 const BLOG_STATUS_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_status',
@@ -108,40 +269,83 @@ const BLOG_POST_LIST_DECL: Omit<ToolDef, 'handler'> = {
 
 const BLOG_POST_READ_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_post_read',
-  description: '读取指定 slug 的博客文章 Markdown 全文与元数据（含当前版本号）；可选附带修订历史摘要。',
+  description:
+    '读取博客文章。默认 mode="meta" 仅返回元数据（title/tags/category/version 等）、字数与章节目录，不将庞大正文塞进上下文；需要看正文时必须传 mode="body" 并用 offset/limit（单次最多 6000 字）或 section 分片读取。',
   tags: ['read'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
       slug: { type: 'string', description: '文章 slug，例如 hello。' },
-      history: { type: 'boolean', description: '是否附带修订历史列表，默认 false。' },
+      mode: {
+        type: 'string',
+        enum: ['meta', 'body'],
+        description: '默认 meta（仅元数据与目录）；读正文传 body。若传了 offset/limit/section 会自动按 body 读取。',
+      },
+      offset: { type: 'integer', description: '正文分片起始字符偏移（0-based，默认 0）。' },
+      limit: { type: 'integer', description: '单次读取最大字符数（200–6000，默认 4000）。' },
+      section: { type: 'string', description: '按章节标题关键词读取单节正文（仍受 limit 上限截断）。' },
+      history: { type: 'boolean', description: 'meta 模式下是否附带修订历史列表，默认 false。' },
     },
     required: ['slug'],
+  },
+};
+
+const BLOG_POST_CHUNK_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'blog_post_chunk',
+  description:
+    `本地正文分片拼接缓冲区（用于写或大改长文章，不受审批策略限制）。先 start 拿 id，再多次 append（每次最多 ${MAX_CHUNK_CHARS} 字），最后把 chunkId 传给 blog_post_save，避免单次调用输出超长被截断。`,
+  tags: ['write'],
+  parameters: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      action: { type: 'string', enum: ['start', 'append', 'list', 'clear'], description: '缓冲区操作。' },
+      slug: { type: 'string', description: '目标文章 slug（start 时必填）。' },
+      id: { type: 'string', description: '缓冲区 id，如 bc-xxxxxxxx（append / clear 时必填）。' },
+      content: { type: 'string', description: `正文分片内容（最多 ${MAX_CHUNK_CHARS} 字；append 时必填）。` },
+    },
+    required: ['action'],
   },
 };
 
 const BLOG_POST_SAVE_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_post_save',
   description:
-    '在主人明确委托时新建或更新主人的博客文章（受 siteWritePolicy 约束：默认只记录提案，须主人在私聊/控制台/小屋新回复点头后再调 blog_write_approve）。更新先读原文，传 version、标题和完整正文。',
+    '提议新建或更新主人博客文章（受 siteWritePolicy 约束：默认先存提案待主人新消息点头）。【重要】更新标签/摘要/分类/标题/置顶时只需传 slug、version 和要改的元数据（或 addTags/removeTags），不要传 body，后台会原样保留原文；局部改文用 bodyEdits；写长文先用 blog_post_chunk 拼好后传 chunkId。',
   tags: ['write'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
       slug: { type: 'string', description: '小写英文、数字和短横线，如 my-new-post。' },
-      title: { type: 'string', description: '文章标题。' },
-      body: { type: 'string', description: '正文 Markdown。' },
-      description: { type: 'string', description: '摘要说明。' },
-      category: { type: 'string', description: '分类，默认「随笔」。' },
-      tags: { type: 'array', items: { type: 'string' }, description: '标签数组。' },
-      published: { type: 'string', description: '发布日期 YYYY-MM-DD（新建省略为今天，更新省略保留原值）。' },
-      draft: { type: 'boolean', description: '是否为草稿（受站点安全策略约束，默认 true）。' },
-      pinned: { type: 'boolean', description: '是否置顶，默认 false。' },
       version: { type: 'integer', description: '更新已有文章时的基准版本号（新建不传）。' },
+      title: { type: 'string', description: '文章标题（新建必填；更新不改可省略）。' },
+      description: { type: 'string', description: '摘要说明。' },
+      category: { type: 'string', description: '分类，新建默认「随笔」，更新省略保留原值。' },
+      tags: { type: 'array', items: { type: 'string' }, description: '整组覆盖标签数组（仅追加/删除推荐用 addTags/removeTags）。' },
+      addTags: { type: 'array', items: { type: 'string' }, description: '在保留原标签基础上追加的标签，例如 ["AI课程", "数学"]。' },
+      removeTags: { type: 'array', items: { type: 'string' }, description: '从现有标签中移除的标签。' },
+      published: { type: 'string', description: '发布日期 YYYY-MM-DD（新建省略为今天，更新省略保留原值）。' },
+      draft: { type: 'boolean', description: '是否为草稿（已发布文章更新元数据默认维持公开，仅显式传 true 才撤为草稿）。' },
+      pinned: { type: 'boolean', description: '是否置顶，默认保留原值。' },
+      body: { type: 'string', description: '完整正文 Markdown（仅小短文直接传；改元数据时严禁传此字段，长文请用 chunkId）。' },
+      bodyEdits: {
+        type: 'array',
+        description: '局部精确替换正文片段（每项的 find 须在原文中唯一匹配 1 次），免去重传整篇正文。',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            find: { type: 'string', description: '原文中唯一匹配的片段。' },
+            replace: { type: 'string', description: '替换后的文本。' },
+          },
+          required: ['find', 'replace'],
+        },
+      },
+      chunkId: { type: 'string', description: '来自 blog_post_chunk 的长文缓冲区 id（保存批准后自动清理）。' },
     },
-    required: ['slug', 'title', 'body'],
+    required: ['slug'],
   },
 };
 
@@ -389,56 +593,206 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
   const postRead = async (args: Record<string, unknown>): Promise<string> => {
     const slug = String(args?.slug ?? '').trim();
     checkSlug(slug);
-    const res = await deps.cli.call<{ zip: string }>({ cmd: 'post pull', args: [slug] });
-    const md = extractZipText(Buffer.from(res.zip, 'base64'), 'index.md')
-      .replace(/\.\/images\/([a-f0-9]{64})\.\w+/g, '/media/$1');
-    if (!args?.history) return md;
-    const revs = (await deps.cli.call<Array<{ version: number; created: string }>>({
-      cmd: 'post history',
-      args: [slug],
-    })) || [];
-    const histText = revs.length
-      ? `\n\n---\n修订历史：${revs.map((r) => `v${r.version}(${r.created})`).join('、')}`
-      : '';
-    return md + histText;
+    const section = typeof args?.section === 'string' ? args.section.trim() : '';
+    const hasSliceArgs = args?.offset !== undefined || args?.limit !== undefined || Boolean(section);
+    const modeRaw = args?.mode;
+    if (modeRaw !== undefined && modeRaw !== 'meta' && modeRaw !== 'body') {
+      throw new Error('mode 必须为 meta 或 body');
+    }
+    const mode: 'meta' | 'body' = modeRaw ?? (hasSliceArgs ? 'body' : 'meta');
+
+    const article = await loadArticleParts(deps.cli, slug, Boolean(args?.history));
+    const outline = extractOutline(article.body);
+
+    if (mode === 'meta') {
+      const d = article.data;
+      const tags = Array.isArray(d.tags) ? d.tags : [];
+      const lineCount = article.body ? article.body.split(/\r?\n/).length : 0;
+      const statusLabel = article.deleted ? '已删除' : d.draft ? '草稿' : '已发布';
+      const lines: string[] = [
+        `[文章元数据] slug=${slug}｜version=${article.version}｜状态=${statusLabel}${d.pinned ? '｜置顶' : ''}`,
+        `标题：${String(d.title ?? '')}`,
+        `分类：${String(d.category ?? '随笔')}｜标签：${tags.length ? tags.join(', ') : '（无）'}`,
+        `发布时间：${String(d.published ?? '')}${d.style ? `｜风格：${String(d.style)}` : ''}${d.image ? `｜封面：${String(d.image)}` : ''}`,
+        `摘要：${String(d.description ?? '') || '（无）'}`,
+        `正文统计：${article.body.length} 字符 / ${lineCount} 行`,
+      ];
+      if (outline.length) {
+        lines.push('章节目录（offset 为字符起始位置）：');
+        for (const h of outline) {
+          lines.push(`- ${'#'.repeat(h.level)} ${h.title} (@${h.offset})`);
+        }
+      }
+      if (args?.history && article.history.length) {
+        lines.push(`修订历史：${article.history.map((r) => `v${r.version}(${r.created ?? ''})`).join('、')}`);
+      }
+      lines.push(
+        '提示：只改标签/摘要/分类等元数据时，直接调 blog_post_save（传 slug、version 与要改字段/addTags，不要传 body）；需读正文请传 mode="body" + offset/limit 或 section。',
+      );
+      return lines.join('\n');
+    }
+
+    const limitRaw = args?.limit !== undefined ? Number(args.limit) : READ_DEFAULT_CHARS;
+    if (!Number.isFinite(limitRaw)) throw new Error('limit 必须是整数');
+    const limit = Math.min(READ_MAX_CHARS, Math.max(READ_MIN_CHARS, Math.trunc(limitRaw)));
+    const total = article.body.length;
+
+    let start = 0;
+    let sliceEndLimit = total;
+    if (section) {
+      const needle = section.toLowerCase();
+      const idx = outline.findIndex((h) => h.title.toLowerCase() === needle)
+        ?? -1;
+      const matchIdx = idx >= 0 ? idx : outline.findIndex((h) => h.title.toLowerCase().includes(needle));
+      if (matchIdx < 0) {
+        const avail = outline.map((h) => h.title).join(' / ') || '（本文无标题章节）';
+        throw new Error(`未找到匹配章节「${section}」，可选章节：${avail}`);
+      }
+      const target = outline[matchIdx];
+      start = target.offset;
+      for (let i = matchIdx + 1; i < outline.length; i++) {
+        if (outline[i].level <= target.level) {
+          sliceEndLimit = outline[i].offset;
+          break;
+        }
+      }
+    } else if (args?.offset !== undefined) {
+      const off = Math.trunc(Number(args.offset));
+      if (!Number.isFinite(off) || off < 0) throw new Error('offset 必须是非负整数');
+      start = Math.min(off, total);
+    }
+
+    let end = Math.min(sliceEndLimit, start + limit);
+    if (end < sliceEndLimit && end > start) {
+      const windowStart = Math.max(start, end - 200);
+      const lastNl = article.body.lastIndexOf('\n', end - 1);
+      if (lastNl >= windowStart) end = lastNl + 1;
+    }
+
+    const chunk = article.body.slice(start, end);
+    const remainingInScope = Math.max(0, sliceEndLimit - end);
+    const remainingTotal = Math.max(0, total - end);
+    const footer =
+      remainingInScope > 0
+        ? `当前范围剩余 ${remainingInScope} 字符，下一片传 mode="body", offset=${end}`
+        : remainingTotal > 0
+          ? `本节已完（全文还剩 ${remainingTotal} 字符，继续读可传 offset=${end}）`
+          : '已到文末';
+    return `[正文分片] slug=${slug} v${article.version}｜字符 ${start}..${end} / 共 ${total}（${footer}）\n---\n${chunk}`;
+  };
+
+  const postChunk = async (args: Record<string, unknown>): Promise<string> => {
+    const action = String(args?.action ?? '').trim();
+    if (action === 'start') {
+      const slug = String(args?.slug ?? '').trim();
+      checkSlug(slug);
+      const content = args?.content === undefined ? '' : String(args.content);
+      const buf = deps.chunks.start(slug, content);
+      return `已创建正文缓冲区 ${buf.id}（slug=${buf.slug}，已存 ${buf.chunkCount} 片共 ${buf.totalChars} 字）。继续追加用 action="append"，写完传给 blog_post_save({ slug: "${buf.slug}", chunkId: "${buf.id}", ... })。`;
+    }
+    if (action === 'append') {
+      const id = String(args?.id ?? '').trim();
+      if (!id) throw new Error('append 需要传 id');
+      const content = typeof args?.content === 'string' ? args.content : '';
+      const buf = deps.chunks.append(id, content);
+      return `已追加正文分片到 ${buf.id}（slug=${buf.slug}，累计 ${buf.chunkCount} 片共 ${buf.totalChars} 字）。`;
+    }
+    if (action === 'list') {
+      const rows = deps.chunks.list();
+      if (!rows.length) return '当前没有暂存的正文缓冲区。';
+      return rows.map((b) => `- ${b.id}｜slug=${b.slug}｜${b.chunkCount} 片 / ${b.totalChars} 字｜更新于 ${b.updatedAt}`).join('\n');
+    }
+    if (action === 'clear') {
+      const id = String(args?.id ?? '').trim();
+      if (!id) throw new Error('clear 需要传 id');
+      return deps.chunks.remove(id) ? `已清理缓冲区 ${id}。` : `未找到缓冲区 ${id}。`;
+    }
+    throw new Error(`不支持的 action「${action}」（仅支持 start / append / list / clear）`);
   };
 
   const executePostSave = async (args: Record<string, unknown>): Promise<string> => {
     const cfg = deps.getCfg();
     const slug = String(args?.slug ?? '').trim();
     checkSlug(slug);
-    const title = String(args?.title ?? '').trim();
-    if (!title) throw new Error('title 不能为空');
-    const body = String(args?.body ?? '');
-    if (!body.trim()) throw new Error('body 不能为空');
-
-    if (args.draft !== undefined && typeof args.draft !== 'boolean') throw new Error('draft 必须为布尔值');
-    const requestedDraft = args.draft !== false;
-    const forcedDraft = !cfg.allowDirectPostPublish && requestedDraft === false;
-    const draft = cfg.allowDirectPostPublish ? requestedDraft : true;
+    const hasVersion = args.version !== undefined;
 
     let previous: Record<string, unknown> = {};
-    if (args.version !== undefined) {
+    let prevBody = '';
+    if (hasVersion) {
       if (!Number.isSafeInteger(args.version) || Number(args.version) < 1) throw new Error('version 必须为正整数');
-      const history = await deps.cli.call<Array<{ version: number; value: { data: Record<string, unknown>; deleted?: boolean } }>>({
-        cmd: 'post history',
-        args: [slug],
-      });
-      const current = history[0];
-      if (!current?.value?.data || current.version !== args.version) throw new Error('版本冲突，请重新读取文章');
-      if (current.value.deleted) throw new Error('文章已删除，请先恢复');
-      previous = current.value.data;
-      if (!previous.draft && draft && args.draft !== true) {
-        throw new Error('保存为草稿将撤下已发布文章，确认后传 draft:true');
-      }
+      const current = await loadArticleParts(deps.cli, slug);
+      if (current.version !== args.version) throw new Error('版本冲突，请重新读取文章元数据');
+      if (current.deleted) throw new Error('文章已删除，请先恢复');
+      previous = current.data;
+      prevBody = current.body;
     }
+
+    const title = typeof args?.title === 'string' && args.title.trim()
+      ? args.title.trim()
+      : String(previous.title ?? '').trim();
+    if (!title) throw new Error('title 不能为空');
+
+    const chunkId = typeof args?.chunkId === 'string' ? args.chunkId.trim() : '';
+    const edits = normalizeBodyEdits(args?.bodyEdits);
+
+    let finalBody = prevBody;
+    let bodyModeLabel = `原样保留（${prevBody.length} 字）`;
+    if (chunkId) {
+      const buf = deps.chunks.get(chunkId);
+      if (!buf) throw new Error(`找不到正文缓冲区「${chunkId}」`);
+      if (buf.slug !== slug) throw new Error(`缓冲区 ${chunkId} 属于「${buf.slug}」，与当前 slug「${slug}」不匹配`);
+      finalBody = deps.chunks.assemble(chunkId);
+      bodyModeLabel = `分片组装（${buf.chunks.length} 片共 ${finalBody.length} 字）`;
+    } else if (edits) {
+      if (!hasVersion) throw new Error('新建文章不能使用 bodyEdits');
+      let working = prevBody;
+      for (const [idx, edit] of edits.entries()) {
+        const count = working.split(edit.find).length - 1;
+        if (count !== 1) {
+          throw new Error(`bodyEdits[${idx}] 命中 ${count} 次（必须唯一匹配 1 次）：${edit.find.slice(0, 40)}`);
+        }
+        working = working.replace(edit.find, () => edit.replace);
+      }
+      finalBody = working;
+      bodyModeLabel = `局部替换 ${edits.length} 处（${finalBody.length} 字）`;
+    } else if (typeof args?.body === 'string') {
+      if (!args.body.trim()) throw new Error('body 不能为空');
+      finalBody = args.body;
+      bodyModeLabel = hasVersion ? `整篇更新（${finalBody.length} 字）` : `新建正文（${finalBody.length} 字）`;
+    } else if (!hasVersion) {
+      throw new Error('新建文章必须提供 body 或 chunkId');
+    }
+
+    if (args.draft !== undefined && typeof args.draft !== 'boolean') throw new Error('draft 必须为布尔值');
+
+    let draft: boolean;
+    let forcedDraft = false;
+    if (hasVersion && previous.draft === false) {
+      // 已发布文章更新元数据/局部修订时，默认维持公开，不因 allowDirectPostPublish=false 强迫下线。
+      draft = args.draft === true;
+    } else {
+      const requestedDraft = args.draft !== false;
+      forcedDraft = !cfg.allowDirectPostPublish && requestedDraft === false;
+      draft = cfg.allowDirectPostPublish ? requestedDraft : true;
+    }
+
+    const baseTags = normalizeTagList(args.tags, 'tags')
+      ?? (Array.isArray(previous.tags) ? previous.tags.map((t) => String(t).trim()).filter(Boolean) : []);
+    const addTags = normalizeTagList(args.addTags, 'addTags') ?? [];
+    const removeTags = new Set(normalizeTagList(args.removeTags, 'removeTags') ?? []);
+    const finalTags: string[] = [];
+    for (const t of [...baseTags, ...addTags]) {
+      if (!removeTags.has(t) && !finalTags.includes(t)) finalTags.push(t);
+    }
+
     const data: Record<string, unknown> = {
       published: new Date().toISOString().slice(0, 10),
       ...previous,
       title,
       draft,
+      tags: finalTags,
     };
-    for (const key of ['published', 'description', 'category', 'tags', 'pinned']) {
+    for (const key of ['published', 'description', 'category', 'pinned']) {
       if (args[key] !== undefined) data[key] = args[key];
     }
 
@@ -446,18 +800,20 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
       cmd: 'post upload',
       args: [slug],
       data,
-      body,
+      body: finalBody,
     };
     if (typeof args?.version === 'number' && Number.isSafeInteger(args.version)) {
       req.version = args.version;
     }
 
     const saved = await deps.cli.call<{ id: string; version: number; url: string }>(req);
+    if (chunkId) deps.chunks.remove(chunkId);
     deps.onStatusChanged?.();
     const note = forcedDraft
       ? '（已按安全策略存为草稿；如需正式公开，请显式调用 blog_post_state({ slug, action: "publish" })）'
       : '';
-    return `文章已保存：slug=${saved.id}｜版本=v${saved.version}｜状态=${draft ? '草稿' : '已发布'}｜路径=${saved.url}${note}`;
+    const tagSummary = finalTags.length ? finalTags.join(', ') : '（无）';
+    return `文章已保存：slug=${saved.id}｜版本=v${saved.version}｜状态=${draft ? '草稿' : '已发布'}｜标签=[${tagSummary}]｜正文=${bodyModeLabel}｜路径=${saved.url}${note}`;
   };
 
   const executePostState = async (args: Record<string, unknown>): Promise<string> => {
@@ -610,16 +966,81 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
   const postSave = async (args: Record<string, unknown>): Promise<string> => {
     const slug = String(args?.slug ?? '').trim();
     checkSlug(slug);
-    const title = String(args?.title ?? '').trim();
-    if (!title) throw new Error('title 不能为空');
-    const body = String(args?.body ?? '');
-    if (!body.trim()) throw new Error('body 不能为空');
-    if (args.draft !== undefined && typeof args.draft !== 'boolean') throw new Error('draft 必须为布尔值');
-    if (args.version !== undefined && (!Number.isSafeInteger(args.version) || Number(args.version) < 1)) {
+
+    const hasVersion = args.version !== undefined;
+    if (hasVersion && (!Number.isSafeInteger(args.version) || Number(args.version) < 1)) {
       throw new Error('version 必须为正整数');
     }
-    const op = args.version !== undefined ? `更新文章 v${args.version}` : '新建文章草稿';
-    return guardSiteWrite('blog_post_save', `${op} slug=${slug}《${title}》（正文 ${body.length} 字）`, { ...args });
+    if (args.draft !== undefined && typeof args.draft !== 'boolean') {
+      throw new Error('draft 必须为布尔值');
+    }
+
+    const hasBody = args.body !== undefined;
+    const hasEdits = args.bodyEdits !== undefined;
+    const chunkId = typeof args.chunkId === 'string' ? args.chunkId.trim() : '';
+    const hasChunk = Boolean(chunkId);
+    if (Number(hasBody) + Number(hasEdits) + Number(hasChunk) > 1) {
+      throw new Error('body、bodyEdits 与 chunkId 三者每次只能传一个');
+    }
+
+    const tags = normalizeTagList(args.tags, 'tags');
+    const addTags = normalizeTagList(args.addTags, 'addTags');
+    const removeTags = normalizeTagList(args.removeTags, 'removeTags');
+    const edits = hasEdits ? normalizeBodyEdits(args.bodyEdits) : undefined;
+
+    let bodyDesc = '正文原样保留';
+    if (hasChunk) {
+      const buf = deps.chunks.get(chunkId);
+      if (!buf || buf.totalChars === 0) throw new Error(`找不到非空正文缓冲区「${chunkId}」`);
+      if (buf.slug !== slug) throw new Error(`缓冲区 ${chunkId} 属于「${buf.slug}」，与当前 slug「${slug}」不匹配`);
+      bodyDesc = `分片组装 ${buf.chunks.length} 片共 ${buf.totalChars} 字`;
+    } else if (edits) {
+      if (!hasVersion) throw new Error('新建文章不能使用 bodyEdits，请传 body 或 chunkId');
+      bodyDesc = `局部修改正文 ${edits.length} 处`;
+    } else if (hasBody) {
+      const bodyStr = String(args.body ?? '');
+      if (!bodyStr.trim()) throw new Error('body 不能为空');
+      bodyDesc = `整篇正文 ${bodyStr.length} 字`;
+    }
+
+    const title = typeof args.title === 'string' ? args.title.trim() : '';
+    if (!hasVersion) {
+      if (!title) throw new Error('新建文章时 title 不能为空');
+      if (!hasBody && !hasChunk) throw new Error('新建文章必须提供 body 或 chunkId');
+    } else {
+      const hasMetaChange =
+        Boolean(title) ||
+        args.description !== undefined ||
+        args.category !== undefined ||
+        tags !== undefined ||
+        addTags !== undefined ||
+        removeTags !== undefined ||
+        args.published !== undefined ||
+        args.pinned !== undefined ||
+        args.draft !== undefined;
+      if (!hasMetaChange && !hasBody && !hasEdits && !hasChunk) {
+        throw new Error('更新文章至少需要传入一项要修改的元数据或正文变更');
+      }
+    }
+
+    const details: string[] = [];
+    if (title) details.push(`title=《${title}》`);
+    if (addTags?.length) details.push(`addTags=[${addTags.join(', ')}]`);
+    if (removeTags?.length) details.push(`removeTags=[${removeTags.join(', ')}]`);
+    if (tags) details.push(`tags=[${tags.join(', ')}]`);
+    if (args.category !== undefined) details.push(`category=${String(args.category)}`);
+    if (args.description !== undefined) details.push('更新摘要');
+    if (args.pinned !== undefined) details.push(`pinned=${String(args.pinned)}`);
+    if (args.draft !== undefined) details.push(`draft=${String(args.draft)}`);
+    details.push(bodyDesc);
+
+    const kind = !hasVersion
+      ? `新建文章草稿 slug=${slug}`
+      : hasBody || hasEdits || hasChunk
+        ? `更新文章 v${args.version} slug=${slug}`
+        : `仅更新文章元数据 v${args.version} slug=${slug}`;
+
+    return guardSiteWrite('blog_post_save', `${kind}（${details.join('，')}）`, { ...args });
   };
 
   const postState = async (args: Record<string, unknown>): Promise<string> => {
@@ -801,6 +1222,7 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
     { ...BLOG_XIAOYU_UPLOAD_IMAGE_DECL, handler: xiaoyuUploadImage },
     { ...BLOG_POST_LIST_DECL, handler: postList },
     { ...BLOG_POST_READ_DECL, handler: postRead },
+    { ...BLOG_POST_CHUNK_DECL, handler: postChunk },
     { ...BLOG_POST_SAVE_DECL, handler: postSave },
     { ...BLOG_POST_STATE_DECL, handler: postState },
     { ...BLOG_NOTE_SET_DECL, handler: noteSet },

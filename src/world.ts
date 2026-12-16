@@ -21,6 +21,7 @@ import { BlogApiClient } from './lib/api-client.ts';
 import { BlogCliClient, type CliRunner } from './lib/cli-client.ts';
 import { createDiaryTools, dayInTz, type DiaryRecord } from './lib/diary-tools.ts';
 import { createBlogTools, XIAOYU_STATES } from './lib/blog-tools.ts';
+import { BlogBodyChunkStore } from './lib/body-chunks.ts';
 import { BlogWriteProposalStore } from './lib/write-proposals.ts';
 import {
   DiaryRemindStateStore,
@@ -67,6 +68,7 @@ export class BlogWorld implements World {
   private readonly cli: BlogCliClient;
   private readonly remindStore: DiaryRemindStateStore;
   private readonly proposals: BlogWriteProposalStore;
+  private readonly chunks: BlogBodyChunkStore;
   private host: WorldHost | null = null;
   private refreshing: Promise<void> | null = null;
   private remindTimer: ReturnType<typeof setInterval> | null = null;
@@ -93,6 +95,7 @@ export class BlogWorld implements World {
     this.cli = new BlogCliClient(() => this.cfg, this.ctx.cliRunner);
     this.remindStore = new DiaryRemindStateStore(this.ctx.dataDir ?? '.');
     this.proposals = new BlogWriteProposalStore(this.ctx.dataDir ?? '.', this.ctx.now);
+    this.chunks = new BlogBodyChunkStore(this.ctx.dataDir ?? '.', this.ctx.now);
     this.lastRemindedDate = this.remindStore.readDate();
   }
 
@@ -255,6 +258,7 @@ export class BlogWorld implements World {
           dataDir: this.ctx.dataDir,
         }),
         proposals: this.proposals,
+        chunks: this.chunks,
         getEventStore: () => (this.host as any)?.store,
         getOwnerCtxOpts: () => ({
           cottageConv: readCottageConv(this.ctx.botDir),

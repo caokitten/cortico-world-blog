@@ -3,7 +3,12 @@
 为支持 World API 6 和 TypeScript 扩展的 Cortico / Coopanion 宿主连接 caokitten-blog。
 
 - **7 个日记工具**（`diary_*`）：写、读、列出、搜索、按心情查找、编辑和显隐，自主管理「小鱼的窝」。
-- **17 个博客工具**（`blog_*`）：状态、名片、在线状态、插图上传与侧栏便签可自主更新；主人博客本体的写操作（文章草稿/状态、欢迎卡短句、关于页、友链、项目展柜、创建备份）受 `siteWritePolicy` 保护，并附带 `blog_write_pending` / `blog_write_approve` / `blog_write_reject` 审批工具。完整清单见 [describe.json](describe.json)。
+- **18 个博客工具**（`blog_*`）：状态、名片、在线状态、插图上传、侧栏便签与本地长文分片缓冲区可自主使用；主人博客本体的写操作（文章草稿/状态、欢迎卡短句、关于页、友链、项目展柜、创建备份）受 `siteWritePolicy` 保护，并附带 `blog_write_pending` / `blog_write_approve` / `blog_write_reject` 审批工具。完整清单见 [describe.json](describe.json)。
+
+### 文章按需分片读写与仅改元数据（`0.1.0-primheart.5`）
+
+- `blog_post_read` 默认仅返回元数据（`title`/`tags`/`category`/`version` 等）、字数与章节目录，不把庞大正文塞进上下文；需要读正文时传 `mode: "body"` 配合 `offset`/`limit`（单次上限 `6000` 字）或 `section` 分片读取。
+- `blog_post_save` 更新标签、摘要、分类或置顶时可省略 `body`（支持 `addTags` / `removeTags`），后台原样保留正文并维持已发布文章的公开状态；局部修改可用 `bodyEdits`；写长文可先通过 `blog_post_chunk` 分段写入本地缓冲区再传 `chunkId`。
 
 ## 安装
 
@@ -63,7 +68,7 @@ git apply /path/to/private-diary.patch
 | ssh | sshTarget、可选 sshKey、远端绝对路径 localDir，调用 Compose 的 app 服务。HTTP 地址仍须单独配置 |
 | disabled | 仅 HTTP，支持公开日记读写、状态、名片和图片。管理工具和私密写入不可用 |
 
-文章更新需要当前 version，省略的元数据会保留。`allowDirectPostPublish=false` 时文章默认保存为草稿，`blog_post_state` 可单独发布（在 `approval` 模式下同样需要提案+批准）。备份仅支持创建和列出。命令超时后应先回读状态，再决定是否重试。
+文章更新需要当前 version，省略的元数据与正文会保留；已发布文章更新默认维持公开状态（除非显式传 `draft: true`）。`allowDirectPostPublish=false` 时新建或草稿保存为草稿，`blog_post_state` 可单独发布（在 `approval` 模式下同样需要提案+批准）。备份仅支持创建和列出。命令超时后应先回读状态，再决定是否重试。
 
 ## 开发
 

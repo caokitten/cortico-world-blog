@@ -68,6 +68,11 @@ function createFakeBlogBackend(token) {
         draft: false,
         deleted: false,
         title: '你好世界',
+        description: '第一篇文章摘要',
+        category: '随笔',
+        tags: ['你好'],
+        published: '2026-12-12T00:00:00.000Z',
+        pinned: false,
         body: '# 你好\n\n第一篇文章。',
       },
     ],
@@ -216,13 +221,48 @@ function createFakeBlogBackend(token) {
         const md = `---\ntitle: ${p.title}\nversion: ${p.version}\ndraft: ${Boolean(p.draft)}\n---\n${p.body}`;
         return { zip: makeSingleFileZip('index.md', md, true).toString('base64') };
       }
-      case 'post history':
-        return [{ version: 2, created: '2026-12-12 10:00:00' }, { version: 1, created: '2026-12-11 10:00:00' }];
+      case 'post history': {
+        const p = state.posts.find((x) => x.id === id);
+        if (!p) return [];
+        return [
+          {
+            version: p.version,
+            created: '2026-12-12 10:00:00',
+            value: {
+              id: p.id,
+              body: p.body,
+              version: p.version,
+              deleted: Boolean(p.deleted),
+              data: {
+                title: p.title,
+                description: p.description ?? '',
+                category: p.category ?? '随笔',
+                tags: p.tags ?? [],
+                published: p.published ?? '2026-12-12T00:00:00.000Z',
+                draft: Boolean(p.draft),
+                pinned: Boolean(p.pinned),
+              },
+            },
+          },
+        ];
+      }
       case 'post upload': {
         const old = state.posts.find((x) => x.id === id);
         if ((old?.version ?? 0) !== (req.version ?? 0)) throw new Error('版本冲突，请先 pull 并合并');
         const nextVer = (old?.version ?? 0) + 1;
-        const item = { id, title: req.data.title, body: req.body, draft: Boolean(req.data.draft), deleted: false, version: nextVer };
+        const item = {
+          id,
+          title: req.data.title,
+          description: req.data.description ?? old?.description ?? '',
+          category: req.data.category ?? old?.category ?? '随笔',
+          tags: Array.isArray(req.data.tags) ? req.data.tags : (old?.tags ?? []),
+          published: req.data.published ?? old?.published ?? '2026-12-12T00:00:00.000Z',
+          pinned: Boolean(req.data.pinned),
+          body: req.body,
+          draft: Boolean(req.data.draft),
+          deleted: false,
+          version: nextVer,
+        };
         if (old) Object.assign(old, item);
         else state.posts.push(item);
         return { id, version: nextVer, url: `/posts/${id}/` };
@@ -454,10 +494,14 @@ test('小鱼日记全链路（公开/私密/幂等/![拦截/读/搜/心情/编�
     const pubAfter = await (await fetch(`${baseUrl}/api/v1/xiaoyu/diaries`)).json();
     assert.equal(pubAfter.length, 2);
 
-    // 6. 个人博客文章读写（ZIP 解压 + 强制草稿 + 显式发布）
-    const postContent = await toolByName(tools, 'blog_post_read').handler({ slug: 'hello', history: true });
-    assert.match(postContent, /第一篇文章/);
-    assert.match(postContent, /修订历史：v2/);
+    // 6. 个人博客文章读写（默认仅元数据 + 分片读正文 + 强制草稿 + 显式发布）
+    const postMeta = await toolByName(tools, 'blog_post_read').handler({ slug: 'hello', history: true });
+    assert.match(postMeta, /你好世界/);
+    assert.match(postMeta, /修订历史：v2/);
+    assert.doesNotMatch(postMeta, /第一篇文章。/);
+
+    const postContent = await toolByName(tools, 'blog_post_read').handler({ slug: 'hello', mode: 'body' });
+    assert.match(postContent, /第一篇文章。/);
 
     const saveDraft = await toolByName(tools, 'blog_post_save').handler({
       slug: 'new-note',
@@ -680,7 +724,7 @@ test('默认 approval 策略：7 个受控写操作落提案（便签/名片/小
     const tools = world.tools();
     const run = (name, args = {}) => toolByName(tools, name).handler(args);
 
-    assert.equal(tools.length, 24);
+    assert.equal(tools.length, 25);
     assert.match(world.envPromptVars().siteWritePolicyNote, /approval/);
 
     // 1. 自主区（便签、名片、状态、日记）与只读直接放行
@@ -830,6 +874,145 @@ test('readonly 策略：7 个受控写操作全部硬拦截（0 CLI 写入），
     assert.equal(state.cliCalls.length, callsBefore, 'readonly 模式下不应触发任何 CLI 写命令');
   } finally {
     await world?.stop();
+    server.close();
+    server.closeAllConnections?.();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('长文章分片读写、仅改元数据免传正文（保留已发布状态）与 bodyEdits/blog_post_chunk 闭环', async () => {
+  const token = 'd'.repeat(64);
+  const { server, state, cliRunner } = createFakeBlogBackend(token);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const root = mkdtempSync(join(tmpdir(), 'blog-chunk-test-'));
+  try {
+    mkdirSync(join(root, 'data', 'worlds', 'blog'), { recursive: true });
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ owner: { qq: '10001' } }));
+
+    const longPartA = '## 第一章\n\n' + '甲'.repeat(4500) + '\n';
+    const longPartB = '## 第二章\n\n这里有独一无二的句子标记_XYZ。\n' + '乙'.repeat(4500) + '\n';
+    const longPartC = '## 第三章\n\n' + '丙'.repeat(3200) + '\n';
+    const longBody = longPartA + longPartB + longPartC;
+    state.posts.push({
+      id: 'ml-basics',
+      version: 4,
+      draft: false,
+      deleted: false,
+      title: '机器学习基础 01',
+      description: '旧摘要',
+      category: '技术',
+      tags: ['AI', '机器学习'],
+      published: '2026-12-13T09:28:52.000Z',
+      pinned: false,
+      body: longBody,
+    });
+
+    const store = createMemoryEventStore();
+    const world = new BlogWorld({
+      botDir: root,
+      dataDir: join(root, 'data', 'worlds', 'blog'),
+      timezone: 'Asia/Shanghai',
+      cfg: {
+        enabled: true,
+        apiBaseUrl: baseUrl,
+        publicSiteUrl: 'https://example.test',
+        apiToken: token,
+        cliMode: 'docker',
+        siteWritePolicy: 'approval',
+        allowDirectPostPublish: false,
+      },
+      cliRunner,
+    });
+    await world.start({ store, pushEvent: async () => {} });
+    const tools = world.tools();
+    const run = (name, args = {}) => toolByName(tools, name).handler(args);
+
+    // 1. 默认 meta 模式不返回正文内容，但返回精确元数据、字数与章节目录
+    const metaOut = await run('blog_post_read', { slug: 'ml-basics' });
+    assert.match(metaOut, /version=4/);
+    assert.match(metaOut, /AI, 机器学习/);
+    assert.match(metaOut, /## 第二章 \(@\d+\)/);
+    assert.doesNotMatch(metaOut, /独一无二的句子标记_XYZ/);
+
+    // 2. 分片读取正文，limit 超过 6000 时会被安全钳制，翻片可完整拼回原文
+    const c1 = await run('blog_post_read', { slug: 'ml-basics', mode: 'body', offset: 0, limit: 99999 });
+    assert.ok(c1.length < 6500, '分片回执体积应受限于 6000 字符上限');
+    const nextOff1 = Number(/offset=(\d+)/.exec(c1)?.[1]);
+    assert.ok(nextOff1 > 0 && nextOff1 <= 6000);
+    const c2 = await run('blog_post_read', { slug: 'ml-basics', mode: 'body', offset: nextOff1, limit: 6000 });
+    const nextOff2 = Number(/offset=(\d+)/.exec(c2)?.[1]);
+    const c3 = await run('blog_post_read', { slug: 'ml-basics', mode: 'body', offset: nextOff2, limit: 6000 });
+    assert.match(c3, /已到文末/);
+    const extractSlice = (s) => s.slice(s.indexOf('\n---\n') + 5);
+    assert.equal(extractSlice(c1) + extractSlice(c2) + extractSlice(c3), longBody);
+
+    // 3. 按 section 读指定章节
+    const secOut = await run('blog_post_read', { slug: 'ml-basics', section: '第二章', limit: 6000 });
+    assert.match(secOut, /独一无二的句子标记_XYZ/);
+    assert.doesNotMatch(secOut, /第一章/);
+
+    // 4. 仅改标签：免传 body，且已发布文章在 allowDirectPostPublish=false 时保持 draft=false
+    const tagProp = await run('blog_post_save', {
+      slug: 'ml-basics',
+      version: 4,
+      addTags: ['AI课程', '数学'],
+    });
+    const tagPropId = /id=(bw-[a-f0-9]+)/.exec(tagProp)[1];
+    assert.match(tagProp, /正文原样保留/);
+    store.push({ origin: 'external', source: 'snowluma', text: '[私聊10001 19:25:00] 「主人·Tester(10001)」 → 可以，加上吧' });
+    const tagOk = await run('blog_write_approve', { id: tagPropId });
+    assert.match(tagOk, /状态=已发布/);
+    assert.match(tagOk, /AI, 机器学习, AI课程, 数学/);
+
+    const updatedPost = state.posts.find((p) => p.id === 'ml-basics');
+    assert.equal(updatedPost.version, 5);
+    assert.equal(updatedPost.draft, false, '已发布文章更新标签不应被撤成草稿');
+    assert.equal(updatedPost.body, longBody, '免传 body 时万字正文必须原封不动');
+    assert.deepEqual(updatedPost.tags, ['AI', '机器学习', 'AI课程', '数学']);
+
+    // 5. 局部 bodyEdits 替换（免传整篇正文）
+    const editProp = await run('blog_post_save', {
+      slug: 'ml-basics',
+      version: 5,
+      removeTags: ['数学'],
+      bodyEdits: [{ find: '独一无二的句子标记_XYZ', replace: '已精确局部替换_OK' }],
+    });
+    const editPropId = /id=(bw-[a-f0-9]+)/.exec(editProp)[1];
+    store.push({ origin: 'external', source: 'console', text: '同意局部修改' });
+    await run('blog_write_approve', { id: editPropId });
+    assert.equal(updatedPost.version, 6);
+    assert.match(updatedPost.body, /已精确局部替换_OK/);
+    assert.doesNotMatch(updatedPost.body, /独一无二的句子标记_XYZ/);
+    assert.deepEqual(updatedPost.tags, ['AI', '机器学习', 'AI课程']);
+
+    // 6. blog_post_chunk 分片写长文 -> blog_post_save(chunkId) -> approve -> 自动清理缓冲区
+    await assert.rejects(
+      run('blog_post_chunk', { action: 'start', slug: 'long-new', content: 'x'.repeat(6001) }),
+      /最多 6000 字符/,
+    );
+    const s1 = await run('blog_post_chunk', { action: 'start', slug: 'long-new', content: 'A'.repeat(4000) });
+    const chunkId = /(bc-[a-f0-9]+)/.exec(s1)[1];
+    await run('blog_post_chunk', { action: 'append', id: chunkId, content: 'B'.repeat(4000) });
+    await run('blog_post_chunk', { action: 'append', id: chunkId, content: 'C'.repeat(3000) });
+    const chunkProp = await run('blog_post_save', {
+      slug: 'long-new',
+      title: '分片拼装长文',
+      chunkId,
+    });
+    assert.match(chunkProp, /3 片共 11000 字/);
+    const chunkPropId = /id=(bw-[a-f0-9]+)/.exec(chunkProp)[1];
+    store.push({ origin: 'external', source: 'console', text: '批准分片新建' });
+    await run('blog_write_approve', { id: chunkPropId });
+    const longNew = state.posts.find((p) => p.id === 'long-new');
+    assert.equal(longNew.body, 'A'.repeat(4000) + 'B'.repeat(4000) + 'C'.repeat(3000));
+    assert.equal(longNew.draft, true);
+    assert.match(await run('blog_post_chunk', { action: 'list' }), /没有暂存/);
+
+    await world.stop();
+  } finally {
     server.close();
     server.closeAllConnections?.();
     rmSync(root, { recursive: true, force: true });

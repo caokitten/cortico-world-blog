@@ -100,16 +100,24 @@
       "name": "blog_post_read",
       "tags": ["read"],
       "description": {
-        "zh": "读取博客文章正文 Markdown、元数据与可选修订历史。",
-        "en": "Read a blog post's Markdown, metadata, and optional revision history."
+        "zh": "读取博客文章元数据与目录（默认只返回元数据），或按 offset/limit/section 分片读取正文。",
+        "en": "Read blog post metadata and outline by default, or read body chunks via offset/limit/section."
+      }
+    },
+    {
+      "name": "blog_post_chunk",
+      "tags": ["write"],
+      "description": {
+        "zh": "分段拼接长文章正文到本地缓冲区，供 blog_post_save(chunkId) 使用。",
+        "en": "Stage long blog post bodies in chunks into a local buffer for blog_post_save(chunkId)."
       }
     },
     {
       "name": "blog_post_save",
       "tags": ["write"],
       "description": {
-        "zh": "提议创建或更新主人博客文章（受 siteWritePolicy 约束，默认先存提案待主人批准）。",
-        "en": "Propose creating or updating an owner blog post (gated by siteWritePolicy)."
+        "zh": "提议新建或更新主人博客文章：改元数据不传 body，局部改文用 bodyEdits，写长文用 chunkId（受 siteWritePolicy 约束）。",
+        "en": "Propose creating or updating an owner blog post (metadata-only without body, partial bodyEdits, or chunkId)."
       }
     },
     {

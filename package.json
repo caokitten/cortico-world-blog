@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-blog",
-  "version": "0.1.0-primheart.4",
+  "version": "0.1.0-primheart.5",
   "type": "module",
   "description": "个人博客与小鱼的窝：小鱼日记/名片/状态与侧栏便签自主管理，主人博客本体写操作走审批/只读硬闸门。",
   "license": "MIT",
