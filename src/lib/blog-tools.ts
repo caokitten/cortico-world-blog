@@ -1,11 +1,12 @@
 /**
- * 博客本体与小鱼其他能力的 14 把管理工具。
+ * 博客本体与小鱼其他能力的 17 把管理工具（含 3 把博客写审批工具）。
  *
  * 权限策略（已锁定）：
- * - 小鱼名片 / 状态 / 图片上传全开放；
- * - 博客文章默认草稿（allowDirectPostPublish=false 时 blog_post_save 强制 draft:true），
- *   需要发布由显式调用 blog_post_state({ slug, action: 'publish' })；
- * - 便签、短句、关于页、友链、项目同步/显隐、创建备份全开放；
+ * - 小鱼名片 / 状态 / 图片上传与首页侧栏便签全开放（自主）；
+ * - 主人博客本体写操作（blog_post_save / blog_post_state / blog_quotes(增改删) /
+ *   blog_about(update) / blog_friends(增删) / blog_projects(sync/hide/show) / blog_backup(create)）
+ *   受 `siteWritePolicy`（approval / readonly / open）硬闸门控制；
+ * - approval 模式下不直接写库，须主人在私聊 / 控制台 / 小屋新发消息点头后调 `blog_write_approve`；
  * - post purge、backup restore、全局配置修改永久不暴露。
  */
 import type { ToolDef } from 'cortico/core/types.ts';
@@ -13,6 +14,8 @@ import type { BlogWorldConfig } from '../config.ts';
 import type { BlogApiClient, XiaoyuProfile, XiaoyuState } from './api-client.ts';
 import type { BlogCliClient } from './cli-client.ts';
 import { readAllowedImage, type MediaPathRoots } from './media-source.ts';
+import { ownerContextAfter, type EventReaderLike } from './owner-context.ts';
+import type { BlogWriteProposalStore } from './write-proposals.ts';
 import { extractZipText } from './zip.mjs';
 
 export interface BlogToolsDeps {
@@ -20,6 +23,9 @@ export interface BlogToolsDeps {
   api: BlogApiClient;
   cli: BlogCliClient;
   mediaRoots: () => MediaPathRoots;
+  proposals: BlogWriteProposalStore;
+  getEventStore: () => EventReaderLike | null | undefined;
+  getOwnerCtxOpts: () => { cottageConv: string; ownerUid: string };
   onStatusChanged?: () => void;
 }
 
@@ -118,7 +124,7 @@ const BLOG_POST_READ_DECL: Omit<ToolDef, 'handler'> = {
 const BLOG_POST_SAVE_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_post_save',
   description:
-    '新建默认草稿。更新先读原文，传 version、标题和完整正文，保留未传的元数据。已发布文章存为草稿会下线，须确认后明确传 draft:true。',
+    '在主人明确委托时新建或更新主人的博客文章（受 siteWritePolicy 约束：默认只记录提案，须主人在私聊/控制台/小屋新回复点头后再调 blog_write_approve）。更新先读原文，传 version、标题和完整正文。',
   tags: ['write'],
   parameters: {
     type: 'object',
@@ -141,7 +147,8 @@ const BLOG_POST_SAVE_DECL: Omit<ToolDef, 'handler'> = {
 
 const BLOG_POST_STATE_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_post_state',
-  description: '切换博客文章状态：publish（正式发布）、unpublish（撤回为草稿）、delete（移入回收站）、restore（从回收站恢复）。不支持永久清除。',
+  description:
+    '切换主人博客文章状态：publish / unpublish / delete / restore（受 siteWritePolicy 约束：默认须先经提案并等主人新消息点头）。不支持永久清除。',
   tags: ['write'],
   parameters: {
     type: 'object',
@@ -170,7 +177,7 @@ const BLOG_NOTE_SET_DECL: Omit<ToolDef, 'handler'> = {
 
 const BLOG_QUOTES_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_quotes',
-  description: '管理博客随机短句：list（列出）、add（新增）、edit（按 id 修改）、remove（按 id 删除）。',
+  description: '管理博客随机短句：list（只读）；add / edit / remove 受 siteWritePolicy 约束，默认须先提议并等主人新消息点头。',
   tags: ['write'],
   parameters: {
     type: 'object',
@@ -186,7 +193,7 @@ const BLOG_QUOTES_DECL: Omit<ToolDef, 'handler'> = {
 
 const BLOG_ABOUT_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_about',
-  description: '读取或更新博客「关于页」Markdown 内容。修改前请先 read 避免丢掉主人原内容。',
+  description: '读取（read，只读）或更新（update）主人博客「关于页」Markdown。update 受 siteWritePolicy 约束，改前先 read 并等主人同意。',
   tags: ['write'],
   parameters: {
     type: 'object',
@@ -201,7 +208,7 @@ const BLOG_ABOUT_DECL: Omit<ToolDef, 'handler'> = {
 
 const BLOG_FRIENDS_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_friends',
-  description: '管理博客友链：list（列出）、add（添加/同网址更新，需传头像图片句柄 imageSource）、remove（按 url 删除）。',
+  description: '管理主人博客友链：list（只读）；add / remove 受 siteWritePolicy 约束（add 需传 imageSource）。',
   tags: ['write'],
   parameters: {
     type: 'object',
@@ -219,7 +226,7 @@ const BLOG_FRIENDS_DECL: Omit<ToolDef, 'handler'> = {
 
 const BLOG_PROJECTS_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_projects',
-  description: '管理博客项目展柜：list（列出）、sync（从 GitHub 同步）、hide（隐藏指定仓库）、show（展示指定仓库）。',
+  description: '管理主人博客项目展柜：list（只读）；sync / hide / show 受 siteWritePolicy 约束。',
   tags: ['write'],
   parameters: {
     type: 'object',
@@ -234,7 +241,7 @@ const BLOG_PROJECTS_DECL: Omit<ToolDef, 'handler'> = {
 
 const BLOG_BACKUP_DECL: Omit<ToolDef, 'handler'> = {
   name: 'blog_backup',
-  description: '列出博客服务器已有备份（list）或立即生成一份数据库+图片备份 ZIP（create）。不开放覆盖恢复。',
+  description: '列出博客服务端已有备份（list，只读）或创建新备份 ZIP（create，受 siteWritePolicy 约束）。不开放覆盖恢复。',
   tags: ['write'],
   parameters: {
     type: 'object',
@@ -246,6 +253,42 @@ const BLOG_BACKUP_DECL: Omit<ToolDef, 'handler'> = {
   },
 };
 
+const BLOG_WRITE_PENDING_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'blog_write_pending',
+  description: '查看当前等待主人批准的个人博客本体修改提案。',
+  tags: ['read'],
+  parameters: { type: 'object', additionalProperties: false, properties: {} },
+};
+
+const BLOG_WRITE_APPROVE_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'blog_write_approve',
+  description:
+    '执行一条待批准的个人博客修改提案。仅当提案提出后主人在私聊、WebUI 控制台或小屋发来新消息点头同意时才能放行；同轮自批、普通群聊或群友发言一律拒绝。',
+  tags: ['write'],
+  parameters: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      id: { type: 'string', description: '待批准提案 id（如 bw-xxxxxxxx）。' },
+    },
+    required: ['id'],
+  },
+};
+
+const BLOG_WRITE_REJECT_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'blog_write_reject',
+  description: '撤回或放弃一条待批准的个人博客修改提案。',
+  tags: ['write'],
+  parameters: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      id: { type: 'string', description: '提案 id。' },
+      reason: { type: 'string', description: '撤回原因（可选）。' },
+    },
+    required: ['id'],
+  },
+};
 
 function checkSlug(slug: string): void {
   if (!SLUG_RE.test(slug)) {
@@ -269,8 +312,9 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
         cliErr = (e as Error).message;
       }
     }
+    const pending = deps.proposals.pendingCount();
     const lines: string[] = [
-      `站点：${cliStatus?.title ?? cfg.publicSiteUrl}（API 健康：${health.ok ? '正常' : '异常'}）`,
+      `站点：${cliStatus?.title ?? cfg.publicSiteUrl}（API 健康：${health.ok ? '正常' : '异常'}｜博客写策略：${cfg.siteWritePolicy}${pending ? `｜待批提案：${pending}` : ''}）`,
     ];
     if (cliStatus) {
       lines.push(
@@ -359,7 +403,7 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
     return md + histText;
   };
 
-  const postSave = async (args: Record<string, unknown>): Promise<string> => {
+  const executePostSave = async (args: Record<string, unknown>): Promise<string> => {
     const cfg = deps.getCfg();
     const slug = String(args?.slug ?? '').trim();
     checkSlug(slug);
@@ -376,9 +420,9 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
     let previous: Record<string, unknown> = {};
     if (args.version !== undefined) {
       if (!Number.isSafeInteger(args.version) || Number(args.version) < 1) throw new Error('version 必须为正整数');
-      // post pull 会改写资源路径，原始封面和元数据取自同版本修订。
       const history = await deps.cli.call<Array<{ version: number; value: { data: Record<string, unknown>; deleted?: boolean } }>>({
-        cmd: 'post history', args: [slug],
+        cmd: 'post history',
+        args: [slug],
       });
       const current = history[0];
       if (!current?.value?.data || current.version !== args.version) throw new Error('版本冲突，请重新读取文章');
@@ -416,7 +460,7 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
     return `文章已保存：slug=${saved.id}｜版本=v${saved.version}｜状态=${draft ? '草稿' : '已发布'}｜路径=${saved.url}${note}`;
   };
 
-  const postState = async (args: Record<string, unknown>): Promise<string> => {
+  const executePostState = async (args: Record<string, unknown>): Promise<string> => {
     const slug = String(args?.slug ?? '').trim();
     const action = String(args?.action ?? '').trim();
     checkSlug(slug);
@@ -431,20 +475,8 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
     return `文章 ${res.id} 已执行 ${action}，当前版本 v${res.version}，链接 ${res.url}。`;
   };
 
-  const noteSet = async (args: Record<string, unknown>): Promise<string> => {
-    const text = String(args?.text ?? '').trim();
-    if (!text) throw new Error('text 不能为空');
-    const res = await deps.cli.call<string>({ cmd: 'note set', args: [text] });
-    return `侧边栏便签已更新为：「${res}」。`;
-  };
-
-  const quotes = async (args: Record<string, unknown>): Promise<string> => {
+  const executeQuotesWrite = async (args: Record<string, unknown>): Promise<string> => {
     const action = String(args?.action ?? '').trim();
-    if (action === 'list') {
-      const rows = (await deps.cli.call<Array<{ id: number; text: string }>>({ cmd: 'quote list', args: [] })) || [];
-      if (!rows.length) return '当前没有短句。';
-      return rows.map((q) => `- [${q.id}] ${q.text}`).join('\n');
-    }
     if (action === 'add') {
       const text = String(args?.text ?? '').trim();
       if (!text) throw new Error('add 需要传 text');
@@ -467,31 +499,15 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
     throw new Error(`不支持的 action「${action}」`);
   };
 
-  const about = async (args: Record<string, unknown>): Promise<string> => {
-    const action = String(args?.action ?? '').trim();
-    if (action === 'read') {
-      const body = await deps.cli.call<string>({ cmd: 'about pull', args: [] });
-      return body || '（关于页当前为空）';
-    }
-    if (action === 'update') {
-      const body = String(args?.body ?? '');
-      if (!body.trim()) throw new Error('update 需要传非空 body');
-      await deps.cli.call({ cmd: 'about push', args: [], body });
-      return '关于页已更新。';
-    }
-    throw new Error(`不支持的 action「${action}」`);
+  const executeAboutUpdate = async (args: Record<string, unknown>): Promise<string> => {
+    const body = String(args?.body ?? '');
+    if (!body.trim()) throw new Error('update 需要传非空 body');
+    await deps.cli.call({ cmd: 'about push', args: [], body });
+    return '关于页已更新。';
   };
 
-  const friends = async (args: Record<string, unknown>): Promise<string> => {
+  const executeFriendsWrite = async (args: Record<string, unknown>): Promise<string> => {
     const action = String(args?.action ?? '').trim();
-    if (action === 'list') {
-      const rows = (await deps.cli.call<Array<{ name: string; url: string; description: string }>>({
-        cmd: 'friend list',
-        args: [],
-      })) || [];
-      if (!rows.length) return '当前没有友链。';
-      return rows.map((f) => `- ${f.name}｜${f.url}｜${f.description}`).join('\n');
-    }
     if (action === 'add') {
       const url = String(args?.url ?? '').trim();
       const description = String(args?.description ?? '').trim();
@@ -519,18 +535,8 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
     throw new Error(`不支持的 action「${action}」`);
   };
 
-  const projects = async (args: Record<string, unknown>): Promise<string> => {
+  const executeProjectsWrite = async (args: Record<string, unknown>): Promise<string> => {
     const action = String(args?.action ?? '').trim();
-    if (action === 'list') {
-      const rows = (await deps.cli.call<Array<{ name: string; hidden?: boolean; stars?: number; language?: string }>>({
-        cmd: 'project list',
-        args: [],
-      })) || [];
-      if (!rows.length) return '当前没有项目记录。';
-      return rows
-        .map((p) => `- ${p.name} ${p.hidden ? '[隐藏]' : '[展示]'}${p.language ? ` · ${p.language}` : ''}`)
-        .join('\n');
-    }
     if (action === 'sync') {
       const n = await deps.cli.call<number>({ cmd: 'project sync', args: [] });
       return `已从 GitHub 同步项目列表，共同步 ${n} 个仓库。`;
@@ -544,6 +550,191 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
     throw new Error(`不支持的 action「${action}」`);
   };
 
+  const executeBackupCreate = async (): Promise<string> => {
+    const name = await deps.cli.call<string>({ cmd: 'backup create', args: [] });
+    return `已创建博客全量备份：${name}`;
+  };
+
+  const executeSiteWrite = async (tool: string, args: Record<string, unknown>): Promise<string> => {
+    switch (tool) {
+      case 'blog_post_save':
+        return executePostSave(args);
+      case 'blog_post_state':
+        return executePostState(args);
+      case 'blog_quotes':
+        return executeQuotesWrite(args);
+      case 'blog_about':
+        return executeAboutUpdate(args);
+      case 'blog_friends':
+        return executeFriendsWrite(args);
+      case 'blog_projects':
+        return executeProjectsWrite(args);
+      case 'blog_backup':
+        return executeBackupCreate();
+      default:
+        throw new Error(`未知的博客写操作工具「${tool}」`);
+    }
+  };
+
+  const guardSiteWrite = async (
+    tool: string,
+    summary: string,
+    args: Record<string, unknown>,
+  ): Promise<string> => {
+    const cfg = deps.getCfg();
+    if (cfg.siteWritePolicy === 'readonly') {
+      return `未执行：主人的个人博客本体当前为只读模式（siteWritePolicy=readonly），不能执行「${summary}」。你可以只读或把想法告诉主人，由他决定要不要改。`;
+    }
+    if (cfg.siteWritePolicy === 'open') {
+      return executeSiteWrite(tool, args);
+    }
+    const store = deps.getEventStore();
+    const createdAtCursor = store ? store.latestCursor() : 0;
+    const p = deps.proposals.create({
+      tool,
+      summary,
+      args,
+      createdAtCursor,
+      ttlMinutes: cfg.approvalTtlMinutes,
+    });
+    deps.onStatusChanged?.();
+    return [
+      `已备好提案，**尚未写入博客**（id=${p.id}）。`,
+      `内容：${p.summary}`,
+      `有效期至：${p.expiresAt}。`,
+      `请先停下来问主人是否同意；等主人在私聊（QQ/手机端）、WebUI 控制台或小屋里发来**新的消息**点头后，再调用 blog_write_approve({ id: "${p.id}" }) 执行。`,
+      '普通群聊或同一轮自说自话都会被拒绝；主人不同意请用 blog_write_reject 撤回。',
+    ].join('\n');
+  };
+
+  const postSave = async (args: Record<string, unknown>): Promise<string> => {
+    const slug = String(args?.slug ?? '').trim();
+    checkSlug(slug);
+    const title = String(args?.title ?? '').trim();
+    if (!title) throw new Error('title 不能为空');
+    const body = String(args?.body ?? '');
+    if (!body.trim()) throw new Error('body 不能为空');
+    if (args.draft !== undefined && typeof args.draft !== 'boolean') throw new Error('draft 必须为布尔值');
+    if (args.version !== undefined && (!Number.isSafeInteger(args.version) || Number(args.version) < 1)) {
+      throw new Error('version 必须为正整数');
+    }
+    const op = args.version !== undefined ? `更新文章 v${args.version}` : '新建文章草稿';
+    return guardSiteWrite('blog_post_save', `${op} slug=${slug}《${title}》（正文 ${body.length} 字）`, { ...args });
+  };
+
+  const postState = async (args: Record<string, unknown>): Promise<string> => {
+    const slug = String(args?.slug ?? '').trim();
+    const action = String(args?.action ?? '').trim();
+    checkSlug(slug);
+    if (!['publish', 'unpublish', 'delete', 'restore'].includes(action)) {
+      throw new Error(`不支持的 action「${action}」，仅支持 publish / unpublish / delete / restore`);
+    }
+    return guardSiteWrite('blog_post_state', `切换文章状态 slug=${slug} → ${action}`, { slug, action });
+  };
+
+  const noteSet = async (args: Record<string, unknown>): Promise<string> => {
+    const text = String(args?.text ?? '').trim();
+    if (!text) throw new Error('text 不能为空');
+    const res = await deps.cli.call<string>({ cmd: 'note set', args: [text] });
+    return `侧边栏便签已更新为：「${res}」。`;
+  };
+
+  const quotes = async (args: Record<string, unknown>): Promise<string> => {
+    const action = String(args?.action ?? '').trim();
+    if (action === 'list') {
+      const rows = (await deps.cli.call<Array<{ id: number; text: string }>>({ cmd: 'quote list', args: [] })) || [];
+      if (!rows.length) return '当前没有短句。';
+      return rows.map((q) => `- [${q.id}] ${q.text}`).join('\n');
+    }
+    if (action === 'add') {
+      const text = String(args?.text ?? '').trim();
+      if (!text) throw new Error('add 需要传 text');
+      return guardSiteWrite('blog_quotes', `新增欢迎卡短句：「${text}」`, { action, text });
+    }
+    if (action === 'edit') {
+      const id = String(args?.id ?? '').trim();
+      const text = String(args?.text ?? '').trim();
+      if (!id || !text) throw new Error('edit 需要传 id 与 text');
+      return guardSiteWrite('blog_quotes', `修改短句 id=${id} 为「${text}」`, { action, id, text });
+    }
+    if (action === 'remove') {
+      const id = String(args?.id ?? '').trim();
+      if (!id) throw new Error('remove 需要传 id');
+      return guardSiteWrite('blog_quotes', `删除短句 id=${id}`, { action, id });
+    }
+    throw new Error(`不支持的 action「${action}」`);
+  };
+
+  const about = async (args: Record<string, unknown>): Promise<string> => {
+    const action = String(args?.action ?? '').trim();
+    if (action === 'read') {
+      const body = await deps.cli.call<string>({ cmd: 'about pull', args: [] });
+      return body || '（关于页当前为空）';
+    }
+    if (action === 'update') {
+      const body = String(args?.body ?? '');
+      if (!body.trim()) throw new Error('update 需要传非空 body');
+      return guardSiteWrite('blog_about', `更新博客「关于页」（${body.length} 字）`, { action, body });
+    }
+    throw new Error(`不支持的 action「${action}」`);
+  };
+
+  const friends = async (args: Record<string, unknown>): Promise<string> => {
+    const action = String(args?.action ?? '').trim();
+    if (action === 'list') {
+      const rows = (await deps.cli.call<Array<{ name: string; url: string; description: string }>>({
+        cmd: 'friend list',
+        args: [],
+      })) || [];
+      if (!rows.length) return '当前没有友链。';
+      return rows.map((f) => `- ${f.name}｜${f.url}｜${f.description}`).join('\n');
+    }
+    if (action === 'add') {
+      const url = String(args?.url ?? '').trim();
+      const description = String(args?.description ?? '').trim();
+      const name = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : '';
+      const imageSource = String(args?.imageSource ?? '').trim();
+      if (!url || !description || !imageSource) {
+        throw new Error('add 需要传 url、description 与 imageSource');
+      }
+      readAllowedImage(imageSource, deps.mediaRoots());
+      return guardSiteWrite(
+        'blog_friends',
+        `添加/更新友链 ${name ? `${name} ` : ''}${url}`,
+        { action, url, description, ...(name ? { name } : {}), imageSource },
+      );
+    }
+    if (action === 'remove') {
+      const url = String(args?.url ?? '').trim();
+      if (!url) throw new Error('remove 需要传 url');
+      return guardSiteWrite('blog_friends', `删除友链 ${url}`, { action, url });
+    }
+    throw new Error(`不支持的 action「${action}」`);
+  };
+
+  const projects = async (args: Record<string, unknown>): Promise<string> => {
+    const action = String(args?.action ?? '').trim();
+    if (action === 'list') {
+      const rows = (await deps.cli.call<Array<{ name: string; hidden?: boolean; stars?: number; language?: string }>>({
+        cmd: 'project list',
+        args: [],
+      })) || [];
+      if (!rows.length) return '当前没有项目记录。';
+      return rows
+        .map((p) => `- ${p.name} ${p.hidden ? '[隐藏]' : '[展示]'}${p.language ? ` · ${p.language}` : ''}`)
+        .join('\n');
+    }
+    if (action === 'sync') {
+      return guardSiteWrite('blog_projects', '从 GitHub 同步博客项目展柜', { action });
+    }
+    if (action === 'hide' || action === 'show') {
+      const name = String(args?.name ?? '').trim();
+      if (!name) throw new Error(`${action} 需要传项目名 name`);
+      return guardSiteWrite('blog_projects', `${action === 'hide' ? '隐藏' : '展示'}博客项目 ${name}`, { action, name });
+    }
+    throw new Error(`不支持的 action「${action}」`);
+  };
+
   const backup = async (args: Record<string, unknown>): Promise<string> => {
     const action = String(args?.action ?? '').trim();
     if (action === 'list') {
@@ -551,10 +742,56 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
       return files.length ? `服务端备份（最新在前）：\n${files.map((f) => `- ${f}`).join('\n')}` : '当前没有备份包。';
     }
     if (action === 'create') {
-      const name = await deps.cli.call<string>({ cmd: 'backup create', args: [] });
-      return `已创建博客全量备份：${name}`;
+      return guardSiteWrite('blog_backup', '在服务器创建一份博客全量备份', { action });
     }
     throw new Error(`不支持的 action「${action}」（仅支持 list / create）`);
+  };
+
+  const writePending = async (): Promise<string> => {
+    const rows = deps.proposals.list('pending');
+    if (!rows.length) return '现在没有等待主人批准的博客修改提案。';
+    return rows.map((p) => `- [${p.id}] ${p.tool}｜${p.summary}（有效期至 ${p.expiresAt}）`).join('\n');
+  };
+
+  const writeApprove = async (args: Record<string, unknown>): Promise<string> => {
+    const id = String(args?.id ?? '').trim();
+    if (!id) throw new Error('id 不能为空');
+    const cfg = deps.getCfg();
+    if (cfg.siteWritePolicy === 'readonly') {
+      return '未执行：博客本体当前处于只读模式（siteWritePolicy=readonly）。';
+    }
+    const proposal = deps.proposals.get(id);
+    if (!proposal) return `未执行：找不到提案「${id}」。`;
+    if (proposal.status !== 'pending') {
+      return `未执行：提案「${id}」状态为 ${proposal.status}（不能重复执行或已过期）。`;
+    }
+    const owner = ownerContextAfter(deps.getEventStore(), proposal.createdAtCursor, deps.getOwnerCtxOpts());
+    if (!owner.ok) {
+      return `未执行：需要主人在私聊、WebUI 控制台或小屋发来新消息明确点头（当前校验：${owner.where}）。提案「${id}」仍在保留，等主人新回复同意后再执行。`;
+    }
+    const claimed = deps.proposals.claimForExecution(id);
+    if (!claimed.ok) return `未执行：${claimed.reason}`;
+    try {
+      const receipt = await executeSiteWrite(claimed.proposal.tool, claimed.proposal.args);
+      deps.proposals.mark(id, 'executed', receipt);
+      deps.onStatusChanged?.();
+      return `已批准执行（${owner.where}）：\n${receipt}`;
+    } catch (err) {
+      const msg = (err as Error)?.message ?? String(err);
+      deps.proposals.mark(id, 'failed', msg);
+      deps.onStatusChanged?.();
+      throw err;
+    }
+  };
+
+  const writeReject = async (args: Record<string, unknown>): Promise<string> => {
+    const id = String(args?.id ?? '').trim();
+    if (!id) throw new Error('id 不能为空');
+    const reason = typeof args?.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined;
+    const removed = deps.proposals.reject(id, reason);
+    if (!removed) return `未找到待批准的提案「${id}」（可能已执行、已撤回或已过期）。`;
+    deps.onStatusChanged?.();
+    return `已撤回提案 ${id}：${removed.summary}${reason ? `（原因：${reason}）` : ''}。`;
   };
 
   return [
@@ -572,5 +809,8 @@ export function createBlogTools(deps: BlogToolsDeps): ToolDef[] {
     { ...BLOG_FRIENDS_DECL, handler: friends },
     { ...BLOG_PROJECTS_DECL, handler: projects },
     { ...BLOG_BACKUP_DECL, handler: backup },
+    { ...BLOG_WRITE_PENDING_DECL, handler: writePending },
+    { ...BLOG_WRITE_APPROVE_DECL, handler: writeApprove },
+    { ...BLOG_WRITE_REJECT_DECL, handler: writeReject },
   ];
 }

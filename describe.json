@@ -108,16 +108,16 @@
       "name": "blog_post_save",
       "tags": ["write"],
       "description": {
-        "zh": "创建或更新博客文章（安全策略下默认存为草稿，带版本号防冲突）。",
-        "en": "Create or update a blog post (saved as draft by default under policy)."
+        "zh": "提议创建或更新主人博客文章（受 siteWritePolicy 约束，默认先存提案待主人批准）。",
+        "en": "Propose creating or updating an owner blog post (gated by siteWritePolicy)."
       }
     },
     {
       "name": "blog_post_state",
       "tags": ["write"],
       "description": {
-        "zh": "切换文章状态：publish / unpublish / delete / restore。",
-        "en": "Change post state: publish, unpublish, delete, or restore."
+        "zh": "提议切换主人文章状态：publish / unpublish / delete / restore（受 siteWritePolicy 约束）。",
+        "en": "Propose changing owner post state: publish, unpublish, delete, or restore (gated by siteWritePolicy)."
       }
     },
     {
@@ -132,42 +132,75 @@
       "name": "blog_quotes",
       "tags": ["write"],
       "description": {
-        "zh": "列出、添加、修改或删除博客随机短句。",
-        "en": "List, add, edit, or remove blog quotes."
+        "zh": "列出（只读）或提议添加/修改/删除博客随机短句（写操作受 siteWritePolicy 约束）。",
+        "en": "List (read-only) or propose adding, editing, or removing blog quotes (gated by siteWritePolicy)."
       }
     },
     {
       "name": "blog_about",
       "tags": ["write"],
       "description": {
-        "zh": "读取或更新博客关于页 Markdown。",
-        "en": "Read or update the blog's About page Markdown."
+        "zh": "读取（只读）或提议更新博客关于页 Markdown（写操作受 siteWritePolicy 约束）。",
+        "en": "Read (read-only) or propose updating the blog's About page Markdown (gated by siteWritePolicy)."
       }
     },
     {
       "name": "blog_friends",
       "tags": ["write"],
       "description": {
-        "zh": "列出、添加/更新或删除博客友链。",
-        "en": "List, add/update, or remove blog friend links."
+        "zh": "列出（只读）或提议添加/删除博客友链（写操作受 siteWritePolicy 约束）。",
+        "en": "List (read-only) or propose adding/updating or removing blog friend links (gated by siteWritePolicy)."
       }
     },
     {
       "name": "blog_projects",
       "tags": ["write"],
       "description": {
-        "zh": "列出、同步或显隐博客项目展柜条目。",
-        "en": "List, sync, hide, or show blog project items."
+        "zh": "列出（只读）或提议同步/显隐博客项目展柜（写操作受 siteWritePolicy 约束）。",
+        "en": "List (read-only) or propose syncing, hiding, or showing blog project items (gated by siteWritePolicy)."
       }
     },
     {
       "name": "blog_backup",
       "tags": ["write"],
       "description": {
-        "zh": "列出博客服务端备份或立即创建一次新备份。",
-        "en": "List server blog backups or create a new backup."
+        "zh": "列出服务端备份（只读）或提议创建一次新备份（写操作受 siteWritePolicy 约束）。",
+        "en": "List server blog backups (read-only) or propose creating a new backup (gated by siteWritePolicy)."
+      }
+    },
+    {
+      "name": "blog_write_pending",
+      "tags": ["read"],
+      "description": {
+        "zh": "查看当前等待主人批准的博客本体修改提案。",
+        "en": "List pending blog write proposals awaiting owner approval."
+      }
+    },
+    {
+      "name": "blog_write_approve",
+      "tags": ["write"],
+      "description": {
+        "zh": "主人在私聊、控制台或小屋新发消息同意后，执行一条待批准的博客修改提案。",
+        "en": "Execute a pending blog write proposal after the owner approves in a new private, console, or cottage message."
+      }
+    },
+    {
+      "name": "blog_write_reject",
+      "tags": ["write"],
+      "description": {
+        "zh": "撤回一条待批准的博客修改提案。",
+        "en": "Reject or cancel a pending blog write proposal."
       }
     }
   ],
-  "events": []
+  "events": [
+    {
+      "type": "blog.diary_remind",
+      "trigger": "flush",
+      "description": {
+        "zh": "每天到点且小鱼的窝今天尚未写日记时推送一次内部提醒；已写或关掉开关时静默不推送。",
+        "en": "Internal reminder pushed once per day after the configured hour when no diary entry has been written today; silent when already written or disabled."
+      }
+    }
+  ]
 }

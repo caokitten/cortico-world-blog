@@ -79,7 +79,7 @@ function formatLocalParts(tz: string, dateObj = new Date()): { day: string; time
   return { day, time, iso: `${day}T${time}${sign}${offH}:${offM}` };
 }
 
-function dayInTz(iso: string, tz: string): string {
+export function dayInTz(iso: string, tz: string): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return String(iso).slice(0, 10);
   return formatLocalParts(tz, new Date(ms)).day;

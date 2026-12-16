@@ -4,15 +4,18 @@
  * 零外部依赖；全部字段均可热读取（resolveConfig 从 ctx.cfg 现读）。
  */
 import type { ConfigGroup } from 'cortico/core/types.ts';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 
 export const BLOG_ID = 'blog';
 
 export type CliMode = 'docker' | 'ssh' | 'local' | 'disabled';
 export type DiaryVisibility = 'public' | 'private';
+export type SiteWritePolicy = 'readonly' | 'approval' | 'open';
 
 export interface BlogWorldConfig {
   enabled: boolean;
-  /** 博客内部 API 根地址（服务端默认 http://127.0.0.1:4321）。 */
+  /** 博客内部 API 地址（服务端默认 http://127.0.0.1:4321）。 */
   apiBaseUrl: string;
   /** 博客对外站点地址，用于生成日记/文章链接。 */
   publicSiteUrl: string;
@@ -38,8 +41,16 @@ export interface BlogWorldConfig {
   allowDirectPostPublish: boolean;
   /** 是否允许修改站点全局配置/作者资料（默认 false，硬拦截）。 */
   allowSiteConfigWrite: boolean;
+  /** 主人博客本体写操作策略：approval（提案+主人新消息点头）/ readonly / open。 */
+  siteWritePolicy: SiteWritePolicy;
+  /** 待批准博客修改提案有效期（分钟，默认 60）。 */
+  approvalTtlMinutes: number;
   /** 写日记成功后是否自动顺带上报一次 writing 状态（默认 true）。 */
   autoStatusOnDiary: boolean;
+  /** 是否开启每日日记提醒（默认 true）。 */
+  diaryRemindEnabled: boolean;
+  /** 每日从几点（0–23）开始检查并提醒写日记，默认 22。 */
+  diaryRemindHour: number;
 }
 
 export const DEFAULTS: BlogWorldConfig = {
@@ -57,7 +68,11 @@ export const DEFAULTS: BlogWorldConfig = {
   defaultDiaryVisibility: 'public',
   allowDirectPostPublish: false,
   allowSiteConfigWrite: false,
+  siteWritePolicy: 'approval',
+  approvalTtlMinutes: 60,
   autoStatusOnDiary: true,
+  diaryRemindEnabled: true,
+  diaryRemindHour: 22,
 };
 
 function str(v: unknown, fallback = ''): string {
@@ -90,6 +105,39 @@ function trimSlash(url: string): string {
   return url.replace(/\/+$/, '');
 }
 
+let botConfigCache: { file: string; mtimeMs: number; ownerQq: string; cottageConv: string } | null = null;
+
+function readBotConfigFacts(botDir?: string): { ownerQq: string; cottageConv: string } {
+  const dir = typeof botDir === 'string' ? botDir.trim() : '';
+  if (!dir) return { ownerQq: '', cottageConv: '' };
+  const file = join(dir, 'config.json');
+  try {
+    const st = statSync(file);
+    if (botConfigCache && botConfigCache.file === file && botConfigCache.mtimeMs === st.mtimeMs) {
+      return { ownerQq: botConfigCache.ownerQq, cottageConv: botConfigCache.cottageConv };
+    }
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, any>;
+    const ownerQq = typeof raw?.owner?.qq === 'string' ? raw.owner.qq.trim() : '';
+    const cottage = raw?.worlds?.cottage;
+    const cottageOn = Boolean(cottage && typeof cottage === 'object' && cottage.enabled !== false);
+    const cottageConv = cottageOn ? String(cottage?.location?.conv ?? '').trim() : '';
+    botConfigCache = { file, mtimeMs: st.mtimeMs, ownerQq, cottageConv };
+    return { ownerQq, cottageConv };
+  } catch {
+    return { ownerQq: '', cottageConv: '' };
+  }
+}
+
+/** 读取全局 `<botDir>/config.json` 顶层的 `owner.qq`（按 mtime 轻量缓存）。 */
+export function readGlobalOwnerQq(botDir?: string): string {
+  return readBotConfigFacts(botDir).ownerQq;
+}
+
+/** 读取已启用的小屋群会话 `worlds.cottage.location.conv`（未启用返回空串）。 */
+export function readCottageConv(botDir?: string): string {
+  return readBotConfigFacts(botDir).cottageConv;
+}
+
 export function resolveConfig(raw: unknown): BlogWorldConfig {
   const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const cliRaw = str(src.cliMode, DEFAULTS.cliMode);
@@ -100,6 +148,12 @@ export function resolveConfig(raw: unknown): BlogWorldConfig {
   const visRaw = str(src.defaultDiaryVisibility, DEFAULTS.defaultDiaryVisibility);
   if (visRaw !== 'private' && visRaw !== 'public') throw new Error('defaultDiaryVisibility 必须为 public 或 private');
   const defaultDiaryVisibility: DiaryVisibility = visRaw;
+
+  const policyRaw = str(src.siteWritePolicy, DEFAULTS.siteWritePolicy);
+  if (policyRaw !== 'readonly' && policyRaw !== 'approval' && policyRaw !== 'open') {
+    throw new Error('siteWritePolicy 必须为 readonly、approval 或 open');
+  }
+  const siteWritePolicy: SiteWritePolicy = policyRaw;
 
   return {
     enabled: src.enabled !== false,
@@ -116,7 +170,11 @@ export function resolveConfig(raw: unknown): BlogWorldConfig {
     defaultDiaryVisibility,
     allowDirectPostPublish: bool(src.allowDirectPostPublish, DEFAULTS.allowDirectPostPublish),
     allowSiteConfigWrite: bool(src.allowSiteConfigWrite, DEFAULTS.allowSiteConfigWrite),
+    siteWritePolicy,
+    approvalTtlMinutes: intIn(src.approvalTtlMinutes, DEFAULTS.approvalTtlMinutes, 5, 1440),
     autoStatusOnDiary: bool(src.autoStatusOnDiary, DEFAULTS.autoStatusOnDiary),
+    diaryRemindEnabled: bool(src.diaryRemindEnabled, DEFAULTS.diaryRemindEnabled),
+    diaryRemindHour: intIn(src.diaryRemindHour, DEFAULTS.diaryRemindHour, 0, 23),
   };
 }
 
@@ -140,7 +198,7 @@ export const BLOG_CONFIG_GROUP: ConfigGroup = {
     type: 'object',
     title: '个人博客 · 小鱼的窝',
     description:
-      '连接 caokitten-blog：公开日记与在线状态走 HTTP 集成接口，日记检索/编辑/显隐与博客文章管理走 CLI。',
+      '连接 caokitten-blog：小鱼日记/名片/状态与侧栏便签可自主使用；主人的个人博客本体（文章、短句、关于页、友链、作品、备份）受写权限策略保护。',
     properties: {
       'worlds.blog.apiBaseUrl': {
         type: 'string',
@@ -180,6 +238,22 @@ export const BLOG_CONFIG_GROUP: ConfigGroup = {
         description: 'public（公开展示在小鱼的窝）或 private（要求 CLI 支持直接创建隐藏日记）。',
         'x-hot': true,
       },
+      'worlds.blog.siteWritePolicy': {
+        type: 'string',
+        title: '博客本体写权限（文章/短句/关于/友链/作品/备份）',
+        enum: ['approval', 'readonly', 'open'],
+        description:
+          'approval（默认：仅记录提案，须主人在私聊/控制台/小屋新发消息点头后才能写）、readonly（彻底只读）、open（直接放行）。不影响小鱼日记、名片、状态与侧栏便签。',
+        'x-hot': true,
+      },
+      'worlds.blog.approvalTtlMinutes': {
+        type: 'integer',
+        title: '博客修改提案有效期（分钟）',
+        description: 'approval 模式下提案等待主人点头的时间上限（5–1440，默认 60 分钟）。',
+        minimum: 5,
+        maximum: 1440,
+        'x-hot': true,
+      },
       'worlds.blog.allowDirectPostPublish': {
         type: 'boolean',
         title: '允许直接发布正式文章',
@@ -190,6 +264,20 @@ export const BLOG_CONFIG_GROUP: ConfigGroup = {
         type: 'boolean',
         title: '写日记后自动更新小鱼状态',
         description: '开启后新建公开日记成功会顺带上报一次 writing 状态。',
+        'x-hot': true,
+      },
+      'worlds.blog.diaryRemindEnabled': {
+        type: 'boolean',
+        title: '每日日记提醒',
+        description: '开启后每天到指定小时检查「小鱼的窝」今天是否已写日记；未写才推一条内部提醒（一天最多一次，已写不打扰）。',
+        'x-hot': true,
+      },
+      'worlds.blog.diaryRemindHour': {
+        type: 'integer',
+        title: '日记提醒时间（小时，0–23）',
+        description: '按部署时区（默认东八区）每天从几点起检查并提醒，默认 22 点。',
+        minimum: 0,
+        maximum: 23,
         'x-hot': true,
       },
     },

@@ -1,8 +1,8 @@
 {
   "name": "cortico-world-blog",
-  "version": "0.1.0-primheart.2",
+  "version": "0.1.0-primheart.4",
   "type": "module",
-  "description": "个人博客与小鱼的窝：通过 HTTP 集成协议与管理 CLI 操作 caokitten-blog，并承接小鱼的日记读写与显隐管理。",
+  "description": "个人博客与小鱼的窝：小鱼日记/名片/状态与侧栏便签自主管理，主人博客本体写操作走审批/只读硬闸门。",
   "license": "MIT",
   "engines": {
     "node": ">=22.18"
@@ -33,11 +33,11 @@
     "locales": {
       "zh": {
         "displayName": "个人博客 · 小鱼的窝",
-        "description": "连接主人的个人博客（caokitten-blog）：写/读/搜/改「小鱼的窝」公开或私密日记、更新在线状态与名片、上传插图，以及管理博客文章（默认草稿）、便签、短句、关于页、友链、项目和备份。"
+        "description": "连接主人的个人博客（caokitten-blog）：写/读/搜/改「小鱼的窝」公开或私密日记、更新在线状态/名片与侧栏便签；主人的博客文章、短句、关于页、友链、作品与备份受写权限审批闸门保护。"
       },
       "en": {
         "displayName": "Personal Blog & Xiaoyu's Nest",
-        "description": "Connects to caokitten-blog via HTTP integration API and management CLI: manages Xiaoyu's public/private diaries, status, profile, assets, and blog posts (draft by default), notes, quotes, about page, friends, projects, and backups."
+        "description": "Connects to caokitten-blog: Xiaoyu can manage her diaries, status, profile, assets, and sidebar note autonomously, while owner blog writes (posts, quotes, about, friends, projects, backups) are gated by approval/readonly policy."
       }
     }
   }

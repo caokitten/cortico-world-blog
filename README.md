@@ -1,6 +1,9 @@
 # cortico-world-blog
 
-为支持 World API 6 和 TypeScript 扩展的 Cortico / Coopanion 宿主连接 caokitten-blog。7 个日记工具负责写、读、列出、搜索、按心情查找、编辑和显隐。另 14 个工具管理状态、名片、图片、文章、便签、短句、关于页、友链、项目和备份。完整清单见 [describe.json](describe.json)。
+为支持 World API 6 和 TypeScript 扩展的 Cortico / Coopanion 宿主连接 caokitten-blog。
+
+- **7 个日记工具**（`diary_*`）：写、读、列出、搜索、按心情查找、编辑和显隐，自主管理「小鱼的窝」。
+- **17 个博客工具**（`blog_*`）：状态、名片、在线状态、插图上传与侧栏便签可自主更新；主人博客本体的写操作（文章草稿/状态、欢迎卡短句、关于页、友链、项目展柜、创建备份）受 `siteWritePolicy` 保护，并附带 `blog_write_pending` / `blog_write_approve` / `blog_write_reject` 审批工具。完整清单见 [describe.json](describe.json)。
 
 ## 安装
 
@@ -18,18 +21,31 @@
       "cliMode": "docker",
       "dockerContainer": "caokitten-blog-app-1",
       "defaultDiaryVisibility": "public",
+      "siteWritePolicy": "approval",
+      "approvalTtlMinutes": 60,
       "autoStatusOnDiary": true,
-      "allowDirectPostPublish": false
+      "allowDirectPostPublish": false,
+      "diaryRemindEnabled": true,
+      "diaryRemindHour": 22
     }
   }
 }
 ```
 
-4. 重启并调用 `blog_status` 检查 API 健康和 CLI 统计。先在测试站写一篇草稿并用 `blog_post_read` 回读。停用时关闭 world 并重启，博客数据保留。支持日记让出的 PrimHeart 可设 `diary.mode=auto`，旧工作区日记不会自动迁移。
+4. 重启并调用 `blog_status` 检查 API 健康和 CLI 统计。停用时关闭 world 并重启，博客数据保留。支持日记让出的 PrimHeart 可设 `diary.mode=auto`，旧工作区日记不会自动迁移。
 
-## 权限和兼容性
+## 权限分层与兼容性
 
-**默认日记公开。** 公开日记新建后默认会同步 writing 和心情。隐藏仅影响前台列表和详情，不能撤回已被读取的内容。上传的图片仍可按资源地址访问。CLI 可读取隐藏内容并修改站点，请只在受信任的会话启用。提示词不提供访问控制。
+### 博客本体写闸门（`siteWritePolicy`）
+
+- **`approval`（默认）**：调用 `blog_post_save`、`blog_post_state`、`blog_quotes(add/edit/remove)`、`blog_about(update)`、`blog_friends(add/remove)`、`blog_projects(sync/hide/show)`、`blog_backup(create)` 时**不写入博客数据库**，只在 `<dataDir>/blog-pending-writes.json` 保存待批提案并返回 `id`。必须等主人在**提案提出之后**通过私聊、WebUI 控制台或小屋发来新的消息点头，再调用 `blog_write_approve(id)` 才会真正执行（同轮自批、普通群聊与群友发言一律被代码硬拒绝）。
+- **`readonly`**：上述博客本体写操作在代码层全部拒绝，不触发任何 CLI 写入。
+- **`open`**：直接放行（仍受 `allowDirectPostPublish` 与安全黑名单约束）。
+- 小鱼日记（`diary_*`）、小鱼在线状态/名片/插图、以及首页侧栏便签（`blog_note_set`）均不受该闸门限制，可自主维护。
+
+### 日记与私密补丁
+
+**默认日记公开。** 公开日记新建后默认会同步 writing 和心情。隐藏仅影响前台列表和详情，不能撤回已被读取的内容。上传的图片仍可按资源地址访问。
 
 私密新建依赖随包的 [CLI 补丁](private-diary.patch)，以博客提交 `9b6d56e` 为基线。在博客源码根目录运行下列命令，检查差异后重新构建运行 CLI 的容器。已支持同名命令时无需重复应用。
 
@@ -47,10 +63,10 @@ git apply /path/to/private-diary.patch
 | ssh | sshTarget、可选 sshKey、远端绝对路径 localDir，调用 Compose 的 app 服务。HTTP 地址仍须单独配置 |
 | disabled | 仅 HTTP，支持公开日记读写、状态、名片和图片。管理工具和私密写入不可用 |
 
-文章更新需要当前 version，省略的元数据会保留。默认保存为草稿，已发布文章须显式传 draft=true 才能撤下。blog_post_state 可单独发布。备份仅支持创建和列出。命令超时后应先回读状态，再决定是否重试。
+文章更新需要当前 version，省略的元数据会保留。`allowDirectPostPublish=false` 时文章默认保存为草稿，`blog_post_state` 可单独发布（在 `approval` 模式下同样需要提案+批准）。备份仅支持创建和列出。命令超时后应先回读状态，再决定是否重试。
 
 ## 开发
 
-`npm test` 在本机回环 HTTP 和模拟 CLI 上运行，无需真实令牌或其他仓库。真实联调请使用隔离的博客副本和空数据目录，验证隐藏日记在公开接口不可见、草稿与发布可回读、旧版本更新被拒绝。不要对生产站点跑写入测试。
+`npm test` 在本机回环 HTTP 和模拟 CLI 上运行，无需真实令牌或其他仓库。真实联调请使用隔离的博客副本和空数据目录，不要对生产站点跑写入测试。
 
 MIT，详见 [LICENSE](LICENSE)。
